@@ -76,7 +76,28 @@ pub async fn serve(cfg: Arc<Config>, allow_empty: bool) -> Result<()> {
     // connected over IRC, so a client that joins later sees a live room.
     let streams = bridge.clone().start_streams().await;
     tokio::spawn(bridge.clone().run_requests(request_rx));
-    tokio::spawn(bridge.clone().run_streams(parts.streams));
+    {
+        // Tripwire: nothing else polls this JoinHandle, and a panic in a
+        // detached tokio task is swallowed. If the stream pipeline ever ends,
+        // say so loudly instead of relaying nothing in silence.
+        let run_streams = tokio::spawn(bridge.clone().run_streams(parts.streams));
+        let tripwire_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let outcome = run_streams.await;
+            // A normal shutdown also ends the pipeline; that is expected.
+            if *tripwire_shutdown.borrow() {
+                return;
+            }
+            match outcome {
+                Err(panic) => {
+                    tracing::error!("the River event pipeline ended unexpectedly: {panic}")
+                }
+                Ok(()) => {
+                    tracing::error!("the River event pipeline ended; rooms are no longer relayed")
+                }
+            }
+        });
+    }
     spawn_refresh_loop(bridge.clone(), shutdown_rx.clone());
 
     // Catch SIGINT/SIGTERM so systemd's stop and a Ctrl-C both shut down

@@ -164,7 +164,16 @@ impl StreamSupervisor {
                                                     room: spec.room.clone(),
                                                     event: Box::new(event),
                                                 }).await.is_err() {
-                                                    // The bridge is gone: stop.
+                                                    // The bridge is gone: stop, but
+                                                    // say so — a silent exit here
+                                                    // once left a gateway that
+                                                    // relayed nothing and logged
+                                                    // nothing.
+                                                    tracing::error!(
+                                                        persona = %spec.persona,
+                                                        room = %spec.room,
+                                                        "the bridge stopped reading stream events; giving up"
+                                                    );
                                                     let _ = child.start_kill();
                                                     return;
                                                 }
@@ -219,6 +228,11 @@ impl StreamSupervisor {
                     .await
                     .is_err()
                 {
+                    tracing::error!(
+                        persona = %spec.persona,
+                        room = %spec.room,
+                        "the bridge stopped reading stream events; giving up"
+                    );
                     return;
                 }
 

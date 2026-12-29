@@ -363,16 +363,17 @@ impl RiverCtl {
             .run_ok(config_dir, &["room", "resolve-handle", handle])
             .await?;
         // Human output includes prose; take the last base58-looking token.
-        out.split_whitespace()
-            .filter(|w| w.len() >= 40 && w.chars().all(|c| c.is_ascii_alphanumeric()))
-            .next_back()
+        let key = out
+            .split_whitespace()
+            .rfind(|w| w.len() >= 40 && w.chars().all(|c| c.is_ascii_alphanumeric()))
             .map(|s| s.to_string())
             .ok_or_else(|| {
                 anyhow!(
                     "could not find a room key in riverctl's output: {}",
                     out.trim()
                 )
-            })
+            })?;
+        Ok(key)
     }
 
     /// Is `room` a short handle rather than a full owner key?

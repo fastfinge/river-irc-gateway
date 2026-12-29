@@ -872,8 +872,32 @@ impl Bridge {
                     room,
                     event,
                 } => {
-                    if let Err(e) = self.handle_event(&persona, &room, *event).await {
-                        tracing::warn!(persona, room, "handling a River event failed: {e}");
+                    // Handle each event in its own awaited task: ordering is
+                    // preserved (we wait for it), but a panic in one event
+                    // cannot take the whole stream pipeline down. Before this,
+                    // a single panic ended run_streams, its receiver dropped,
+                    // and every supervisor then exited silently — the gateway
+                    // stopped relaying with nothing in the log.
+                    let this = self.clone();
+                    let p = persona.clone();
+                    let r = room.clone();
+                    let worker =
+                        tokio::spawn(async move { this.handle_event(&p, &r, *event).await });
+                    match worker.await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            tracing::warn!(persona, room, "handling a River event failed: {e}")
+                        }
+                        Err(panic) => {
+                            tracing::error!(
+                                persona,
+                                room,
+                                "handling a River event panicked: {panic}; continuing"
+                            );
+                            // A panic may have poisoned a lock we were
+                            // holding; try to recover the view of River.
+                            self.refresh_catalog().await;
+                        }
                     }
                 }
                 StreamMsg::Started { persona, room } => {
