@@ -20,7 +20,8 @@ Type=simple
 # riverctl is usually a `cargo install` too, in the same place as the gateway.
 Environment=PATH=%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=%h/.cargo/bin/river-irc-gateway serve
-Restart=on-failure
+# `always`: a stray SIGTERM must not leave the gateway dead.
+Restart=always
 RestartSec=5
 
 [Install]
