@@ -1329,7 +1329,6 @@ pub async fn wait_for_shutdown(mut rx: watch::Receiver<bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::irc::server::ServerHandle;
 
     #[test]
     fn dedupe_reports_repeats_and_forgets_the_oldest() {

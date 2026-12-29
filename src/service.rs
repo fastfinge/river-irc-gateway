@@ -135,22 +135,23 @@ mod tests {
         cfg
     }
 
-    /// The whole wiring, minus River: the bridge finds no riverctl identity, so
-    /// it reports warnings and serves an empty catalog. What this proves is
-    /// that the server binds, accepts a client, registers it and puts it in
-    /// the control channel, with every task connected the way `serve` connects
-    /// them.
-    #[tokio::test]
-    async fn binds_and_registers_a_client_without_river() {
-        let dir = tempfile::tempdir().unwrap();
+    /// The task handle of a gateway started by `start_test_gateway`.
+    type TestRun = tokio::task::JoinHandle<Result<()>>;
 
+    /// Start the whole wiring (minus River) on a free port and return the
+    /// address plus the pieces needed to stop it again. The bridge finds no
+    /// riverctl identity, so it reports warnings and serves an empty catalog;
+    /// what this harness proves is that the tasks are wired the way `serve`
+    /// wires them and that a client can register and be placed in the control
+    /// channel.
+    async fn start_test_gateway() -> (std::net::SocketAddr, watch::Sender<bool>, TestRun) {
         // Reserve a free port, then let the server bind it itself.
         let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = probe.local_addr().unwrap();
         drop(probe);
 
         let mut cfg = config_for_tests(&addr.to_string());
-        cfg.river.data_dir = dir.path().to_path_buf();
+        cfg.river.data_dir = std::env::temp_dir().join(format!("rirc-test-{}", addr.port()));
         let cfg = Arc::new(cfg);
 
         let catalog = Arc::new(RwLock::new(Catalog::default()));
@@ -178,6 +179,17 @@ mod tests {
 
         // Give the listener a moment to come up.
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        (addr, shutdown_tx, run)
+    }
+
+    async fn stop_test_gateway(shutdown_tx: watch::Sender<bool>, run: TestRun) {
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), run).await;
+    }
+
+    #[tokio::test]
+    async fn binds_and_registers_a_client_without_river() {
+        let (addr, shutdown_tx, run) = start_test_gateway().await;
 
         // Then talk to it.
         let client = async {
@@ -217,13 +229,74 @@ mod tests {
             (saw_welcome, saw_control_join)
         };
         let (saw_welcome, saw_control_join) = client.await;
-        let _ = shutdown_tx.send(true);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), run).await;
+        stop_test_gateway(shutdown_tx, run).await;
 
         assert!(saw_welcome, "the client should have registered");
         assert!(
             saw_control_join,
             "the client should have been put in the control channel"
+        );
+    }
+
+    /// Regression: text typed in the control channel is a command for the
+    /// `river` bot. It used to fall through to the channel send path and be
+    /// answered "No such channel" — in a channel the client was joined to.
+    #[tokio::test]
+    async fn control_channel_text_is_a_bot_command() {
+        let (addr, shutdown_tx, run) = start_test_gateway().await;
+
+        let client = async {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            write.write_all(b"NICK tester\r\n").await.unwrap();
+            write
+                .write_all(b"USER tester 0 * :Tester\r\n")
+                .await
+                .unwrap();
+            let mut registered = false;
+            let mut help_seen = false;
+            let mut nosuch_seen = false;
+            for _ in 0..80 {
+                let line = match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    lines.next_line(),
+                )
+                .await
+                {
+                    Ok(Ok(Some(line))) => line,
+                    _ => break,
+                };
+                if line.contains(" 001 tester ") {
+                    registered = true;
+                    // Once registered (and so joined to #river), ask for help
+                    // *in the channel*, the way a user naturally would.
+                    write.write_all(b"PRIVMSG #river :help\r\n").await.unwrap();
+                }
+                if line.contains("river-irc-gateway: River rooms are IRC channels here") {
+                    help_seen = true;
+                }
+                if line.contains("No such channel") {
+                    nosuch_seen = true;
+                }
+                if help_seen {
+                    break;
+                }
+            }
+            (registered, help_seen, nosuch_seen)
+        };
+        let (registered, help_seen, nosuch_seen) = client.await;
+        stop_test_gateway(shutdown_tx, run).await;
+
+        assert!(registered, "the client should have registered");
+        assert!(
+            help_seen,
+            "HELP typed in the control channel should get the help text"
+        );
+        assert!(
+            !nosuch_seen,
+            "the control channel must not be answered with \"No such channel\""
         );
     }
 }

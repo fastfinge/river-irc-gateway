@@ -347,7 +347,7 @@ mod tests {
 
     #[test]
     fn welcome_burst_has_the_expected_numerics() {
-        let mut cfg = crate::config::ServerConfig {
+        let cfg = crate::config::ServerConfig {
             motd: vec!["hello".to_string()],
             ..Default::default()
         };

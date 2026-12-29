@@ -1892,7 +1892,15 @@ impl Server {
                 .await;
             return Ok(());
         }
-        if target.starts_with('#') {
+        // Text typed in the control channel is a command for the `river` bot,
+        // just like /msg river. Otherwise it would fall through to the channel
+        // send path, which does not know the control channel and would answer
+        // "No such channel" — very confusing for a channel the client is in.
+        if target.starts_with('#')
+            && protocol::irc_lower(target) == protocol::irc_lower(&self.cfg.server.control_channel)
+        {
+            self.control_command(id, &text).await
+        } else if target.starts_with('#') {
             self.send_to_channel(id, target, &text).await
         } else if protocol::irc_lower(target) == "river" {
             self.control_command(id, &text).await
