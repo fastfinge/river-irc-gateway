@@ -1,0 +1,87 @@
+# river-irc-gateway configuration.
+#
+# This file holds no secrets: River signing keys live in `river.data_dir` and
+# IRC session tokens live in `<data_dir>/tokens.json`, each with owner-only
+# permissions. Copy this file anywhere, or commit it.
+
+[server]
+# Where to listen. The default is loopback, which is the safe choice: put an
+# SSH tunnel in front (ssh -N -L 6667:127.0.0.1:6667 user@gateway-host) or widen it to a
+# private interface (e.g. a Nebula/WireGuard address) deliberately.
+bind = "127.0.0.1:6667"
+
+# Name this server identifies itself with in 001/004/MOTD.
+name = "river-gateway"
+
+# The network name in 005 NETWORK=.
+network = "River"
+
+# Refuse any client that does not present a session token (PASS or SASL PLAIN).
+# Turn this off only for a read-only, anonymous view of your rooms.
+require_auth = true
+
+# The channel the built-in `river` help bot and gateway notices use.
+control_channel = "#river"
+
+motd = [
+  "River IRC gateway. River rooms appear here as channels.",
+  "Type /msg river HELP for the room list.",
+]
+
+# Limits and timings. Defaults shown; delete any line to keep the default.
+# max_clients = 64
+# ping_interval_secs = 90
+# ping_timeout_secs = 90
+# line_split_bytes = 380
+# recent_message_ids = 4096
+
+[river]
+# Path to the riverctl binary (searched on PATH when not absolute).
+# Install it with: cargo install riverctl
+riverctl = "riverctl"
+
+# Freenet node client API. Delete this line to use riverctl's own default
+# (ws://127.0.0.1:7509/v1/contract/command?encodingProtocol=native).
+# node_url = "ws://127.0.0.1:7509/v1/contract/command?encodingProtocol=native"
+
+# Runtime state: one riverctl config directory per persona (their River
+# identities), the token store, and any logs. Owner-only; created if missing.
+data_dir = "~/.local/share/river-irc-gateway"
+
+# How long to wait before restarting a River event stream that exited.
+# riverctl exits 75 when River re-keys a room, which is normal.
+stream_restart_delay_secs = 5
+
+# Warn on the control channel after this many consecutive rapid failures.
+stream_rapid_failure_threshold = 5
+
+# Never make riverctl's daily crates.io version request from a server.
+no_version_check = true
+
+# Re-read each room's roster and name this often.
+roster_refresh_secs = 300
+
+# Use River's Freenet subscription instead of polling. Lower latency, but a
+# subscription keeps failing after a room re-key until riverctl is upgraded,
+# whereas polling keeps working. Off by default.
+subscribe = false
+poll_interval_ms = 1000
+
+# ---------------------------------------------------------------------------
+# Personas: one per River identity this gateway speaks as.
+#
+# Add them with `river-irc-gateway persona add ...`, or by hand:
+#
+# [[persona]]
+# name = "sam"                     # internal name, used by tokens and the CLI
+# nick = "samue"                   # the IRC nickname it appears as
+# mode = "puppet"                  # "puppet" signs as your own River identity;
+#                                  # "relay" prefixes messages with the IRC nick
+# room = [{ room = "<room owner key or short handle>" }]
+# # Per-room options:
+# #   channel = "#my-name"         # override the derived channel name
+# #   send = false                 # read-only channel
+# auto_join = true                 # join the rooms' channels at login
+# single_session = false           # true: a new login kicks the old session
+# enabled = true
+# ---------------------------------------------------------------------------

@@ -1,0 +1,576 @@
+//! Running `riverctl` and reading its JSON.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::Deserialize;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+
+use crate::config::RiverConfig;
+
+/// How long any single `riverctl` invocation may take before it is killed.
+/// Every one of these talks to the Freenet network, so the bar is generous;
+/// a wedged invocation must still not wedge the gateway.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// A typed view of `riverctl room list --format json`.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct StoredRoom {
+    pub name: Option<String>,
+    /// The room owner's verifying key in base58: the room's identity.
+    pub owner_key: Option<String>,
+    pub contract_key: Option<String>,
+    pub self_member_id: Option<String>,
+    pub signing_key_source: Option<String>,
+}
+
+/// One row of `riverctl member list --format json`.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct MemberRow {
+    pub member_id: Option<String>,
+    pub nickname: Option<String>,
+    /// The member's full base58 ed25519 key, or null when unknown. This is the
+    /// only field a trust decision may be based on.
+    pub verifying_key: Option<String>,
+    pub provisional: Option<bool>,
+    pub invited_by: Option<String>,
+    pub invited_by_verifying_key: Option<String>,
+}
+
+/// A typed view of `riverctl room create --format json`.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct CreatedRoom {
+    pub room_name: Option<String>,
+    /// The room's identity: its owner key, which is what the config stores.
+    pub owner_key: Option<String>,
+    pub contract_key: Option<String>,
+}
+
+/// A typed view of `riverctl room short-link --format json`.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct ShortLink {
+    pub handle: Option<String>,
+    /// The canonical share link, containing the full owner key.
+    pub long_link: Option<String>,
+    /// The same link with the handle instead of the key. It only resolves once
+    /// the resolver entry has been published.
+    pub short_link: Option<String>,
+    pub entry_exists: bool,
+}
+
+/// A row of `riverctl identity whoami --format json`.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct IdentityInfo {
+    pub room: Option<String>,
+    pub member_id: Option<String>,
+    pub verifying_key: Option<String>,
+    pub nickname: Option<String>,
+    pub is_owner: Option<bool>,
+    /// `inline`, `override` or `stored`.
+    pub signing_key_source: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CmdOutput {
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl CmdOutput {
+    pub fn ok(&self) -> bool {
+        self.code == Some(0)
+    }
+}
+
+/// The `riverctl` binary and the options every invocation shares.
+#[derive(Debug, Clone)]
+pub struct RiverCtl {
+    pub program: PathBuf,
+    pub node_url: Option<String>,
+    pub no_version_check: bool,
+}
+
+impl RiverCtl {
+    pub fn from_config(cfg: &RiverConfig) -> Self {
+        Self {
+            program: cfg.riverctl.clone(),
+            node_url: cfg.node_url.clone(),
+            no_version_check: cfg.no_version_check,
+        }
+    }
+
+    /// A command with the global options already applied. `--config-dir` is
+    /// what keeps each persona's River identity in its own file, so every
+    /// invocation is scoped to exactly one persona.
+    fn command(&self, config_dir: &Path) -> Command {
+        let mut cmd = Command::new(&self.program);
+        cmd.arg("--config-dir").arg(config_dir);
+        if let Some(url) = &self.node_url {
+            cmd.arg("--node-url").arg(url);
+        }
+        if self.no_version_check {
+            cmd.env("RIVERCTL_NO_VERSION_CHECK", "1");
+        }
+        cmd.stdin(Stdio::null());
+        cmd.kill_on_drop(true);
+        cmd
+    }
+
+    /// Build a long-lived stream command (the caller spawns it).
+    pub fn stream_command(&self, spec: &crate::river::StreamSpec, cfg: &RiverConfig) -> Command {
+        let mut cmd = self.command(&spec.config_dir);
+        cmd.arg("-f")
+            .arg("json")
+            .arg("message")
+            .arg("stream")
+            .arg(&spec.room);
+        cmd.arg("--events").arg(&spec.events);
+        // Never replay history: a restarted stream would otherwise re-emit
+        // messages the gateway has already shown. Live-gap messages are
+        // covered by the roster/`message list` refresh instead.
+        cmd.arg("--initial-messages").arg("0");
+        if cfg.subscribe {
+            cmd.arg("--subscribe");
+        } else {
+            cmd.arg("--poll-interval")
+                .arg(cfg.poll_interval_ms.to_string());
+        }
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        cmd
+    }
+
+    pub async fn run(&self, config_dir: &Path, args: &[&str]) -> Result<CmdOutput> {
+        let mut cmd = self.command(config_dir);
+        cmd.args(args);
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        let child = cmd.spawn().with_context(|| {
+            format!(
+                "running `{}` (is riverctl installed?)",
+                self.program.display()
+            )
+        })?;
+
+        let output = tokio::time::timeout(COMMAND_TIMEOUT, child.wait_with_output())
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "`{} {}` did not finish within {}s",
+                    self.program.display(),
+                    args.join(" "),
+                    COMMAND_TIMEOUT.as_secs()
+                )
+            })?
+            .with_context(|| {
+                format!(
+                    "waiting for `{} {}`",
+                    self.program.display(),
+                    args.join(" ")
+                )
+            })?;
+
+        Ok(CmdOutput {
+            code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+
+    /// Run and require success, returning stdout.
+    pub async fn run_ok(&self, config_dir: &Path, args: &[&str]) -> Result<String> {
+        let out = self.run(config_dir, args).await?;
+        if !out.ok() {
+            let err = if out.stderr.trim().is_empty() {
+                out.stdout.clone()
+            } else {
+                out.stderr.clone()
+            };
+            bail!(
+                "`riverctl {}` failed (exit {:?}): {}",
+                args.join(" "),
+                out.code,
+                err.trim()
+            );
+        }
+        Ok(out.stdout)
+    }
+
+    /// Run and parse the JSON on stdout. riverctl puts diagnostics on stderr
+    /// precisely so stdout stays parseable.
+    pub async fn run_json<T: for<'de> Deserialize<'de>>(
+        &self,
+        config_dir: &Path,
+        args: &[&str],
+    ) -> Result<T> {
+        let stdout = self.run_ok(config_dir, args).await?;
+        let trimmed = stdout.trim();
+        let trimmed = if trimmed.is_empty() { "null" } else { trimmed };
+        serde_json::from_str(trimmed).with_context(|| {
+            format!(
+                "`riverctl {}` did not print usable JSON (first 200 bytes: {:?})",
+                args.join(" "),
+                &trimmed.chars().take(200).collect::<String>()
+            )
+        })
+    }
+
+    pub async fn version(&self) -> Result<String> {
+        // `--version` is a top-level flag and needs no config dir.
+        let mut cmd = Command::new(&self.program);
+        cmd.arg("--version");
+        cmd.stdin(Stdio::null());
+        let out = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+            .await
+            .map_err(|_| anyhow!("`riverctl --version` timed out"))?
+            .with_context(|| {
+                format!(
+                    "running `{}` (is riverctl installed?)",
+                    self.program.display()
+                )
+            })?;
+        if !out.status.success() {
+            bail!("riverctl --version failed");
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// Every room this persona's identity store knows about.
+    pub async fn room_list(&self, config_dir: &Path) -> Result<Vec<StoredRoom>> {
+        self.run_json(config_dir, &["-f", "json", "room", "list"])
+            .await
+    }
+
+    /// The room's member roster. Used to seed the IRC nickname map, and
+    /// re-read on every stream (re)start, because riverctl's stream does not
+    /// report the roster as it is when the stream begins.
+    pub async fn member_list(&self, config_dir: &Path, room: &str) -> Result<Vec<MemberRow>> {
+        self.run_json(config_dir, &["-f", "json", "member", "list", room])
+            .await
+    }
+
+    /// Who this persona's identity signs as in a room. Works offline, so the
+    /// gateway can learn the mapping before any message arrives.
+    ///
+    /// riverctl 0.2.x prints one JSON *object* here, but printed an array in
+    /// earlier builds (and `member list` still does), so accept both.
+    pub async fn identity_whoami(&self, config_dir: &Path, room: &str) -> Result<IdentityInfo> {
+        let stdout = self
+            .run_ok(config_dir, &["-f", "json", "identity", "whoami", room])
+            .await?;
+        let trimmed = stdout.trim();
+        if let Ok(rows) = serde_json::from_str::<Vec<IdentityInfo>>(trimmed) {
+            return rows
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow!("riverctl reported no identity for room {room}"));
+        }
+        serde_json::from_str::<IdentityInfo>(trimmed).map_err(|e| {
+            anyhow!(
+                "`riverctl identity whoami {room}` did not print usable JSON ({e}; first 200 \
+                 bytes: {:?})",
+                &trimmed.chars().take(200).collect::<String>()
+            )
+        })
+    }
+
+    /// Export the persona's identity token, so it can be moved into River's
+    /// own UI. The returned string **is** the key: never log it.
+    pub async fn identity_export(&self, config_dir: &Path, room: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Export {
+            token: String,
+        }
+        let parsed: Export = self
+            .run_json(config_dir, &["-f", "json", "identity", "export", room])
+            .await?;
+        Ok(parsed.token)
+    }
+
+    /// Import an identity token for a room.
+    ///
+    /// The token is handed over in a file inside the persona's own 0700
+    /// directory rather than as a command-line argument, so it never appears
+    /// in the process table and cannot be read by another user on the host.
+    pub async fn identity_import(
+        &self,
+        config_dir: &Path,
+        token: &str,
+        force: bool,
+    ) -> Result<String> {
+        let path = config_dir.join("import-token.tmp");
+        let mut file = tokio::fs::File::create(&path)
+            .await
+            .with_context(|| format!("writing {}", path.display()))?;
+        file.write_all(token.as_bytes()).await?;
+        file.write_all(b"\n").await?;
+        file.flush().await?;
+        drop(file);
+
+        let mut args: Vec<&str> = vec!["identity", "import", "--file"];
+        let path_str = path.to_string_lossy().into_owned();
+        args.push(&path_str);
+        if force {
+            args.push("--force");
+        }
+        let result = self.run_ok(config_dir, &args).await;
+        // The token lived here; remove it whatever happened.
+        let _ = tokio::fs::remove_file(&path).await;
+        result
+    }
+
+    /// Send a message into a room and return its message id, which the gateway
+    /// uses to recognise its own echo on the stream.
+    pub async fn send_message(
+        &self,
+        config_dir: &Path,
+        room: &str,
+        text: &str,
+    ) -> Result<Option<String>> {
+        #[derive(Deserialize)]
+        struct Sent {
+            #[serde(default)]
+            message_id: Option<String>,
+        }
+        let parsed: Sent = self
+            .run_json(config_dir, &["-f", "json", "message", "send", room, text])
+            .await?;
+        Ok(parsed.message_id)
+    }
+
+    /// Set the persona's River nickname in a room.
+    pub async fn set_nickname(&self, config_dir: &Path, room: &str, nickname: &str) -> Result<()> {
+        self.run_ok(
+            config_dir,
+            &["-f", "json", "member", "set-nickname", room, nickname],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Resolve a short room handle (21–22 characters) to the full owner key.
+    pub async fn resolve_handle(&self, config_dir: &Path, handle: &str) -> Result<String> {
+        let out = self
+            .run_ok(config_dir, &["room", "resolve-handle", handle])
+            .await?;
+        // Human output includes prose; take the last base58-looking token.
+        out.split_whitespace()
+            .filter(|w| w.len() >= 40 && w.chars().all(|c| c.is_ascii_alphanumeric()))
+            .next_back()
+            .map(|s| s.to_string())
+            .ok_or_else(|| {
+                anyhow!(
+                    "could not find a room key in riverctl's output: {}",
+                    out.trim()
+                )
+            })
+    }
+
+    /// Is `room` a short handle rather than a full owner key?
+    pub fn looks_like_handle(room: &str) -> bool {
+        room.len() <= 32 && room.chars().all(|c| c.is_ascii_alphanumeric())
+    }
+
+    /// Is this an invitation code rather than a room key? Invitation codes are
+    /// long base58 blobs (hundreds of characters); a room key is 43-45.
+    pub fn looks_like_invitation_code(input: &str) -> bool {
+        input.len() > 64
+            && input.chars().all(|c| c.is_ascii_alphanumeric())
+            && !input.chars().all(|c| c.is_ascii_digit())
+    }
+
+    /// Pull the room id out of whatever the user pasted: a share link (full or
+    /// short), a bare owner key, or a bare handle.
+    ///
+    /// River's links look like
+    /// `https://freenet.org/open#<node>/?room=<owner key or handle>`, and they
+    /// are what people actually have on the clipboard.
+    pub fn room_id_from_input(input: &str) -> String {
+        let trimmed = input.trim().trim_matches(['"', '\'', '<', '>']);
+        if let Some((_, rest)) = trimmed.split_once("room=") {
+            let id: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .collect();
+            if !id.is_empty() {
+                return id;
+            }
+        }
+        trimmed.to_string()
+    }
+
+    /// Create a room and return what riverctl created.
+    pub async fn create_room(
+        &self,
+        config_dir: &Path,
+        name: &str,
+        nickname: &str,
+        private: bool,
+    ) -> Result<CreatedRoom> {
+        let mut args: Vec<&str> = vec![
+            "-f",
+            "json",
+            "room",
+            "create",
+            "--name",
+            name,
+            "--nickname",
+            nickname,
+        ];
+        if private {
+            args.push("--private");
+        }
+        self.run_json(config_dir, &args).await
+    }
+
+    /// The canonical share link, handle and short link for a room.
+    pub async fn room_short_link(&self, config_dir: &Path, room: &str) -> Result<ShortLink> {
+        self.run_json(config_dir, &["-f", "json", "room", "short-link", room])
+            .await
+    }
+
+    /// Accept an invitation code, which is River's own "join this room" path
+    /// for anything that is not a public proof-of-work room.
+    pub async fn invite_accept(
+        &self,
+        config_dir: &Path,
+        code: &str,
+        nickname: Option<&str>,
+    ) -> Result<String> {
+        let mut args: Vec<&str> = vec!["-f", "json", "invite", "accept", code];
+        if let Some(n) = nickname {
+            args.push("--nickname");
+            args.push(n);
+        }
+        self.run_ok(config_dir, &args).await
+    }
+
+    /// `riverctl room list` for a persona, keyed by owner key, for name lookup.
+    pub async fn room_names(&self, config_dir: &Path) -> Result<Vec<(String, String)>> {
+        let rooms = self.room_list(config_dir).await?;
+        Ok(rooms
+            .into_iter()
+            .filter_map(|r| Some((r.owner_key?, r.name.unwrap_or_default())))
+            .collect())
+    }
+}
+
+/// The event kinds the gateway asks for. Listed explicitly rather than using
+/// `all`, because riverctl's README warns that `all` grows unknown kinds with
+/// every upgrade — this list is what the bridge actually renders.
+pub const STREAM_EVENTS: &str = "messages,reactions,deletes,config,bans,members,nicknames";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn looks_like_handle_distinguishes_keys_from_handles() {
+        assert!(RiverCtl::looks_like_handle("AbCdEfGh1234567890123"));
+        assert!(!RiverCtl::looks_like_handle(
+            "8Vt2mQ1FdPq7KjYzWnRbXcLhUeAgSoEiT4vN6yDkZsPfM"
+        ));
+    }
+
+    #[test]
+    fn invitation_codes_are_told_apart_from_room_keys() {
+        let code = "k".repeat(300);
+        assert!(RiverCtl::looks_like_invitation_code(&code));
+        assert!(!RiverCtl::looks_like_invitation_code(
+            "CMAG8q9fY1Pzpv5PMQLm536HKbqhTHCzTKimGLpD4UQw"
+        ));
+        assert!(!RiverCtl::looks_like_invitation_code(
+            "HTXwr8kntVujdX3jm3yrau"
+        ));
+    }
+
+    #[test]
+    fn a_share_link_yields_its_room_id() {
+        assert_eq!(
+            RiverCtl::room_id_from_input(
+                "https://freenet.org/open#raAqMhMG7KUpXBU2SxgCQ3Vh4PYjttxdSWd9ftV7RLv/?room=CMAG8q9fY1Pzpv5PMQLm536HKbqhTHCzTKimGLpD4UQw"
+            ),
+            "CMAG8q9fY1Pzpv5PMQLm536HKbqhTHCzTKimGLpD4UQw"
+        );
+        assert_eq!(
+            RiverCtl::room_id_from_input("HTXwr8kntVujdX3jm3yrau"),
+            "HTXwr8kntVujdX3jm3yrau"
+        );
+        // A whole invite code must survive untouched.
+        let code = "k".repeat(300);
+        assert_eq!(RiverCtl::room_id_from_input(&code), code);
+    }
+
+    #[test]
+    fn create_and_short_link_json_parse() {
+        let created: CreatedRoom = serde_json::from_str(
+            r#"{"room_name":"Gateway E2E","owner_key":"CMAG8q9fY1Pzpv5PMQLm536HKbqhTHCzTKimGLpD4UQw",
+                "contract_key":"4AQkqjcTpCYsMVckDeZ4vzeY7mKCbD5X6FqeGpQ9m3XN"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            created.owner_key.as_deref(),
+            Some("CMAG8q9fY1Pzpv5PMQLm536HKbqhTHCzTKimGLpD4UQw")
+        );
+        let link: ShortLink = serde_json::from_str(
+            r#"{"entry_exists":false,"handle":"HTXwr8kntVujdX3jm3yrau",
+                "long_link":"https://freenet.org/open#x/?room=KEY","short_link":"https://freenet.org/open#x/?room=HTXwr8kntVujdX3jm3yrau",
+                "status":"success"}"#,
+        )
+        .unwrap();
+        assert_eq!(link.handle.as_deref(), Some("HTXwr8kntVujdX3jm3yrau"));
+        assert!(link.long_link.is_some());
+    }
+
+    #[test]
+    fn stored_room_parses_the_riverctl_shape() {
+        let json = r#"[{"name":"Lounge","owner_key":"ABC","contract_key":"K",
+            "self_member_id":"abcd1234","signing_key_source":"stored"}]"#;
+        let rooms: Vec<StoredRoom> = serde_json::from_str(json).unwrap();
+        assert_eq!(rooms[0].name.as_deref(), Some("Lounge"));
+        assert_eq!(rooms[0].self_member_id.as_deref(), Some("abcd1234"));
+    }
+
+    #[test]
+    fn member_rows_tolerate_missing_fields() {
+        let json = r#"[{"member_id":"abcd1234","nickname":"Sam","verifying_key":"VK"},
+                       {"member_id":"efgh5678"}]"#;
+        let members: Vec<MemberRow> = serde_json::from_str(json).unwrap();
+        assert_eq!(members.len(), 2);
+        assert!(members[1].nickname.is_none());
+    }
+
+    #[test]
+    fn identity_info_parses_the_whoami_shape() {
+        let json = r#"[{"room":"R","member_id":"abcd1234","verifying_key":"VK",
+            "nickname":"Sam","is_owner":false,"signing_key_source":"stored"}]"#;
+        let rows: Vec<IdentityInfo> = serde_json::from_str(json).unwrap();
+        assert_eq!(rows[0].verifying_key.as_deref(), Some("VK"));
+        assert_eq!(rows[0].signing_key_source.as_deref(), Some("stored"));
+    }
+
+    #[test]
+    fn stream_events_lists_every_kind_it_renders() {
+        for kind in [
+            "messages",
+            "reactions",
+            "deletes",
+            "config",
+            "bans",
+            "members",
+            "nicknames",
+        ] {
+            assert!(STREAM_EVENTS.split(',').any(|k| k == kind), "{kind}");
+        }
+        assert!(!STREAM_EVENTS.contains("all"));
+    }
+}

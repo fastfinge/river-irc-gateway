@@ -1,0 +1,41 @@
+[package]
+name = "river-irc-gateway"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+description = "An IRC gateway for River, Freenet's decentralized group chat"
+license = "MIT"
+repository = "https://github.com/fastfinge/river-irc-gateway"
+keywords = ["irc", "freenet", "river", "chat", "bridge"]
+categories = ["command-line-utilities", "network-programming"]
+
+[[bin]]
+name = "river-irc-gateway"
+path = "src/main.rs"
+
+[lib]
+name = "river_irc_gateway"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive", "env"] }
+getrandom = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+subtle = "2.6"
+thiserror = "2.0"
+tokio = { version = "1.42", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

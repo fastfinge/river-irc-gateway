@@ -1,0 +1,229 @@
+//! Wiring the pieces together and running the gateway.
+
+use std::sync::{Arc, RwLock};
+
+use anyhow::{Context, Result};
+use tokio::sync::{mpsc, watch};
+
+use crate::auth::{secure_dir, TokenStore};
+use crate::bridge::{spawn_refresh_loop, Bridge, Catalog};
+use crate::config::Config;
+use crate::irc::server::{Server, ServerHandle};
+
+/// How many River→IRC updates may queue before the bridge starts dropping
+/// them. Large enough that a burst of room events never loses one, small
+/// enough that a stalled IRC side cannot grow without bound.
+const IRC_COMMAND_QUEUE: usize = 4096;
+
+pub async fn serve(cfg: Arc<Config>, allow_empty: bool) -> Result<()> {
+    let tokens_path = cfg.token_store_path();
+    secure_dir(&cfg.river.data_dir).with_context(|| {
+        format!(
+            "creating the data directory {} (it holds River signing keys, so it must be writable \
+             only by this user)",
+            cfg.river.data_dir.display()
+        )
+    })?;
+    let tokens = Arc::new(RwLock::new(TokenStore::load(&tokens_path)?));
+
+    // Sanity warnings that are not fatal but that an operator wants to know
+    // about *before* clients start failing to authenticate.
+    if cfg.server.require_auth {
+        let store = tokens.read().unwrap_or_else(|e| e.into_inner());
+        for persona in cfg.enabled_personas() {
+            if store.for_persona(&persona.name).is_empty() {
+                tracing::warn!(
+                    "persona `{}` has no session token: mint one with \
+                     `river-irc-gateway token add --persona {}`",
+                    persona.name,
+                    persona.name
+                );
+            }
+        }
+    }
+    if cfg.enabled_personas().next().is_none() && !allow_empty {
+        anyhow::bail!(
+            "no personas are configured, so there is nothing to bridge.\n\
+             Add one with `river-irc-gateway persona add --name <name> --nick <nick> \
+             --room <room key>`, or pass --allow-empty to start anyway."
+        );
+    }
+
+    let catalog = Arc::new(RwLock::new(Catalog::default()));
+    // River -> IRC.
+    let (command_tx, command_rx) = mpsc::channel(IRC_COMMAND_QUEUE);
+    let handle = Arc::new(ServerHandle::new(command_tx.clone()));
+    // IRC -> River.
+    let (request_tx, request_rx) = mpsc::channel(64);
+
+    let server = Arc::new(Server::new(
+        cfg.clone(),
+        catalog.clone(),
+        request_tx,
+        tokens,
+        command_tx,
+    ));
+
+    let parts = Bridge::build(cfg.clone(), catalog.clone(), handle.clone());
+    let bridge = parts.bridge.clone();
+    // `initialise` takes the Arc by value (it is an `Arc<Self>` method), so
+    // hand it a clone and keep ours.
+    bridge.clone().initialise().await?;
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    // Supervise every room stream. These keep running whether or not anyone is
+    // connected over IRC, so a client that joins later sees a live room.
+    let streams = bridge.clone().start_streams().await;
+    tokio::spawn(bridge.clone().run_requests(request_rx));
+    tokio::spawn(bridge.clone().run_streams(parts.streams));
+    spawn_refresh_loop(bridge.clone(), shutdown_rx.clone());
+
+    // Catch SIGINT/SIGTERM so systemd's stop and a Ctrl-C both shut down
+    // cleanly: clients get a QUIT rather than a dropped socket.
+    {
+        let shutdown_tx = shutdown_tx.clone();
+        tokio::spawn(async move {
+            let mut sigterm =
+                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::warn!("cannot listen for SIGTERM: {e}");
+                        return;
+                    }
+                };
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = sigterm.recv() => {}
+            }
+            tracing::info!("a shutdown signal arrived; stopping");
+            let _ = shutdown_tx.send(true);
+        });
+    }
+
+    let server_task = tokio::spawn(server.clone().run(command_rx, shutdown_rx.clone()));
+    let result = server_task.await;
+    let _ = shutdown_tx.send(true);
+    for stream in streams {
+        stream.abort();
+    }
+    result.context("the server task panicked")?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, PersonaConfig, PersonaMode, RoomConfig};
+
+    fn config_for_tests(bind: &str) -> Config {
+        let mut cfg = Config::default();
+        cfg.server.bind = bind.to_string();
+        cfg.server.require_auth = false;
+        cfg.personas.push(PersonaConfig {
+            name: "sam".into(),
+            nick: "sam".into(),
+            mode: PersonaMode::Puppet,
+            rooms: vec![RoomConfig {
+                room: "ROOM".into(),
+                channel: Some("#river-test-0001".into()),
+                send: true,
+            }],
+            auto_join: true,
+            single_session: false,
+            enabled: true,
+        });
+        cfg
+    }
+
+    /// The whole wiring, minus River: the bridge finds no riverctl identity, so
+    /// it reports warnings and serves an empty catalog. What this proves is
+    /// that the server binds, accepts a client, registers it and puts it in
+    /// the control channel, with every task connected the way `serve` connects
+    /// them.
+    #[tokio::test]
+    async fn binds_and_registers_a_client_without_river() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Reserve a free port, then let the server bind it itself.
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let mut cfg = config_for_tests(&addr.to_string());
+        cfg.river.data_dir = dir.path().to_path_buf();
+        let cfg = Arc::new(cfg);
+
+        let catalog = Arc::new(RwLock::new(Catalog::default()));
+        let (command_tx, command_rx) = mpsc::channel(64);
+        let handle = Arc::new(ServerHandle::new(command_tx.clone()));
+        let (request_tx, request_rx) = mpsc::channel(8);
+        let tokens = Arc::new(RwLock::new(
+            TokenStore::load(&cfg.token_store_path()).unwrap(),
+        ));
+        let server = Arc::new(Server::new(
+            cfg.clone(),
+            catalog.clone(),
+            request_tx,
+            tokens,
+            command_tx,
+        ));
+
+        let parts = Bridge::build(cfg.clone(), catalog.clone(), handle);
+        let bridge = parts.bridge.clone();
+        tokio::spawn(bridge.clone().run_requests(request_rx));
+        tokio::spawn(bridge.clone().run_streams(parts.streams));
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let run = tokio::spawn(server.clone().run(command_rx, shutdown_rx.clone()));
+
+        // Give the listener a moment to come up.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        // Then talk to it.
+        let client = async {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            write.write_all(b"CAP LS 302\r\n").await.unwrap();
+            write.write_all(b"NICK tester\r\n").await.unwrap();
+            write
+                .write_all(b"USER tester 0 * :Tester\r\n")
+                .await
+                .unwrap();
+            write.write_all(b"CAP END\r\n").await.unwrap();
+            let mut saw_welcome = false;
+            let mut saw_control_join = false;
+            for _ in 0..40 {
+                let line = match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    lines.next_line(),
+                )
+                .await
+                {
+                    Ok(Ok(Some(line))) => line,
+                    _ => break,
+                };
+                if line.contains(" 001 tester ") {
+                    saw_welcome = true;
+                }
+                if line.contains("JOIN #river") {
+                    saw_control_join = true;
+                }
+                if saw_welcome && saw_control_join {
+                    break;
+                }
+            }
+            (saw_welcome, saw_control_join)
+        };
+        let (saw_welcome, saw_control_join) = client.await;
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), run).await;
+
+        assert!(saw_welcome, "the client should have registered");
+        assert!(
+            saw_control_join,
+            "the client should have been put in the control channel"
+        );
+    }
+}

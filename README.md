@@ -1,0 +1,211 @@
+# river-irc-gateway
+
+An IRC gateway for [River](https://github.com/freenet/river), the group chat that
+runs on [Freenet](https://freenet.org). It presents each River room as an IRC
+channel and each River member as an IRC nickname, so you can take part in River
+rooms from any IRC client — Irssi, WeeChat, HexChat, a phone client, an
+accessibility-focused client, whatever you already have configured.
+
+River has no IRC bridge of its own; this is one. It talks to River through the
+official `riverctl` command line, one supervised `riverctl` process per
+(persona, room), so it does not need to link against River's internals and keeps
+working as `riverctl` grows.
+
+Tested against `riverctl` 0.2.38 and a Freenet v1.0.0 node.
+
+## How River maps onto IRC
+
+* A River **room** is a channel. The name is derived from the room's display
+  name and its key, e.g. `#river-lounge-9f3c`, or set explicitly with
+  `channel = "#lounge"` in the config.
+* A River **member** is a nickname. River nicknames that are not valid IRC
+  nicknames are sanitized (emoji-only names become `user-<hash>`), and each
+  member also shows its River member id, so two people with similar names stay
+  distinguishable.
+* A River **message** is a `PRIVMSG`, with IRCv3 `time` and `msgid` tags, split
+  into `[1/2]`-style chunks if it is longer than an IRC line.
+* **Edits, deletes, reactions, bans, joins, nick changes** are notices in the
+  channel, from the member who did it.
+* The gateway itself lives in a control channel (`#river` by default) as a
+  `river` bot: `HELP`, `ROOMS`, `WHOAMI`, `STATUS`, `LIST`.
+
+## Requirements
+
+* A reachable Freenet node with River support (the gateway defaults to
+  `ws://127.0.0.1:7509`).
+* [`riverctl`](https://github.com/freenet/river/tree/main/cli) 0.2.x or newer on
+  `PATH`: `cargo install riverctl`.
+* Rust 1.82 or newer to build the gateway: `cargo install --path .`.
+* At least one River room, and an invitation to it if you are not the owner.
+
+## Quick start
+
+```text
+river-irc-gateway init                     # writes ~/.config/river-irc-gateway/config.toml
+river-irc-gateway persona add --name me --nick me
+river-irc-gateway room join --persona me --room '<invite code or share link>'
+river-irc-gateway token add --persona me   # prints the IRC password once
+river-irc-gateway doctor                   # checks the node, riverctl, identities, port
+river-irc-gateway serve
+```
+
+Then point an IRC client at `127.0.0.1:6667` with the token as the server
+password, and the room appears as a channel. There is a longer walk-through,
+including a systemd service, in [INSTALL.md](INSTALL.md).
+
+## Identities and authentication
+
+There are two separate layers, and it is worth keeping them apart.
+
+### The IRC side: session tokens
+
+An IRC client proves which River identity it may speak as with a session token,
+minted by `river-irc-gateway token add --persona <name>`. A token looks like
+`rirc_` followed by 64 hex characters, is shown exactly once, and is stored on
+disk only as a SHA-256 digest in `<data_dir>/tokens.json` (mode 0600).
+
+Clients present it either way an IRC client can:
+
+* as a server password: `/server host 6667 <token>`, which sends `PASS`; or
+* with SASL PLAIN, any username and the token as the password.
+
+Tokens are per device: mint one per machine, label it (`--label phone`), and list
+or revoke them with `token list` / `token revoke <id>`. A token that is minted or
+revoked while the gateway is running takes effect immediately. A gateway with
+`require_auth = false` accepts anyone who can reach the port — only sensible for
+a read-only view of rooms that are already public within your network.
+
+### The River side: personas
+
+A **persona** is one River identity that the gateway speaks as. Each persona gets
+its own `riverctl` config directory under `<data_dir>/personas/<name>/`, holding
+its River signing keys (mode 0700), so two personas never share or clobber a key.
+
+River identities are per room: being `sam` in room A and `sam` in room B are two
+different member ids and two different keys. A persona therefore has one identity
+per room it is in, and each of those can come from a different place:
+
+* **Created by the gateway.** `river-irc-gateway room create --persona me --name
+  "My room" --nickname me` makes a room and an identity for it. This is the
+  gateway's own member: fine for a bridge or a bot.
+* **Joined with an invitation.** `river-irc-gateway room join --persona me --room
+  '<invitation code>'` (or a share link, or a bare room key, or a short handle —
+  paste whichever you have) redeems an invitation and stores the new identity.
+  Room members create invitations with `riverctl invite create <room key>` or
+  from River's own UI. Invitations are the supported way in; see the note on open
+  public rooms under known limitations.
+* **Imported from River**, so IRC *is* you. River's "Back up identity" button
+  produces an identity token; `river-irc-gateway identity import --persona me
+  --room <room key>` takes it, and from then on messages sent over IRC are signed
+  by your own key and appear in River as you, and River clients see your display
+  name and avatar. `identity export --persona me --room <room key>` goes the other
+  way, so you can move an identity the gateway created into River's UI.
+
+To check what a persona actually signs as, `river-irc-gateway identity whoami
+--persona me` prints the member id, nickname and key per room, offline.
+
+### Several clients at once
+
+* **One persona, several clients.** Any number of connections can use the same
+  token: your laptop and your phone are both "you", which is how a bouncer-like
+  setup is supposed to feel. Each connection picks its own IRC nickname, and a
+  second connection that asks for a nickname already in use gets a `_` suffix
+  rather than a collision. Set `single_session = true` on the persona if you
+  would rather a new login kicks the old one off.
+* **Several personas in one room.** Configure two personas with the same room and
+  both appear as members of the channel. Each has its own River identity, so
+  River sees two members; the gateway de-duplicates messages that arrive on both
+  personas' streams, so nothing is printed twice. This is the way to have one IRC
+  connection per person, each with their own River account.
+* **One identity, many IRC nicks.** A persona in `relay` mode uses one River
+  identity for the whole gateway and prefixes each message with the IRC nickname
+  that sent it (`<nick> text`). Useful when you want a single shared River member
+  for a group of IRC users; the trade-off is that River cannot tell them apart.
+* **Yourself twice.** If you send a message from IRC, the sender's own client
+  does not get an echo of it (IRC clients print what you type), and neither do
+  your other connections on the same persona; everyone else, on IRC or in River,
+  sees it normally.
+
+## Commands
+
+```text
+river-irc-gateway serve                        run the gateway
+river-irc-gateway init                         write a starter config
+river-irc-gateway doctor                       check a deployment, one line per check
+river-irc-gateway persona add|remove|list      the River identities the gateway speaks as
+river-irc-gateway room add|create|join|list    the rooms a persona takes part in
+river-irc-gateway identity import|export|whoami  move River identities in and out
+river-irc-gateway token add|list|revoke        IRC session tokens
+```
+
+Every subcommand takes `--config <path>` (or `RIVER_IRC_CONFIG`) and reads the
+same TOML file; `river-irc-gateway <command> --help` explains the flags.
+
+## Configuration
+
+`river-irc-gateway init` writes a commented starter file; the full set of options
+is documented in [config.example.toml](config.example.toml). The config holds no
+secrets — River keys and token digests live in `river.data_dir`, which is created
+mode 0700 — so it is safe to commit, copy between hosts, or paste into an issue.
+
+The settings most people change:
+
+* `server.bind` — where to listen. The default is loopback; put an SSH tunnel in
+  front of it, or bind to a private interface (WireGuard, Nebula, a LAN address)
+  deliberately.
+* `server.require_auth` — leave it on unless the rooms are already public to
+  everyone who can reach the port.
+* `river.riverctl` and `river.node_url` — where the binary and the Freenet node
+  live, when they are not on `PATH` and on `127.0.0.1:7509`.
+* `river.data_dir` — where the keys and tokens live.
+
+## Security notes
+
+* A session token is gateway access, not a River key: someone with the token can
+  read every room the persona is in and write as that persona, but cannot export
+  or reuse the River signing key.
+* River signing keys sit in `<data_dir>/personas/<persona>/` (mode 0700). Backing
+  that directory up is backing up the identities; `identity export` gives you a
+  portable copy you can import into River instead.
+* The gateway speaks for its personas whether or not anyone is connected over
+  IRC: streams run continuously so a client that connects later sees a live room.
+* `server.line_split_bytes` limits River-to-IRC message chunks; lower it if a
+  client behind a strict proxy truncates long lines.
+
+## Known limitations
+
+* **Open public rooms are not bridged.** `riverctl` can join a room that admits
+  members by proof of work (`room join --pow`), but it deliberately keeps no
+  record of an open membership: the room never enters its local room storage, so
+  it cannot be streamed or read back afterwards, and only one-shot sends work.
+  Rooms must be joined by invitation for the gateway to bridge them. A room owner
+  can close proof-of-work admission and invite people instead
+  (`riverctl room config <room> --public-admission false`).
+* Direct messages are not bridged; rooms only.
+* No history replay: a client that joins sees messages from the moment its stream
+  started, not the room's history. (River's own history is in River.)
+* River's typing indicators and read receipts have no IRC equivalent and are
+  dropped.
+* The gateway is one process per Freenet node, serving every persona from that
+  node's client API. There is no federation between gateways.
+* `riverctl` is a moving target. The gateway asks for the JSON output mode and
+  tolerates prose where it must, but a `riverctl` that renames a subcommand will
+  need a matching change here.
+
+## Development
+
+```text
+cargo test          # unit tests, no network needed
+cargo clippy --all-targets
+cargo build --release
+```
+
+The code is laid out as: `config` (the TOML file and derived values), `auth`
+(tokens and identity-token helpers), `irc` (wire protocol, server, client state
+machine), `river` (running `riverctl`, its JSON, its event stream), `bridge`
+(routing between the two worlds, de-duplication) and `provision` (the CLI
+subcommands that set a deployment up).
+
+## License
+
+MIT. See [LICENSE](LICENSE).

@@ -1,0 +1,27 @@
+# IRC gateway for River (Freenet).
+#
+# Install to ~/.config/systemd/user/river-irc-gateway.service then:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now river-irc-gateway
+#   loginctl enable-linger "$USER"     # keep it running while logged out
+#
+# It reads ~/.config/river-irc-gateway/config.toml. Point RIVER_IRC_CONFIG
+# somewhere else if your config is elsewhere, and RIVER_IRC_LOG at a tracing
+# filter (debug, info, warn) to change how loud it is.
+
+[Unit]
+Description=IRC gateway for River (Freenet)
+Documentation=https://github.com/fastfinge/river-irc-gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# riverctl is usually a `cargo install` too, in the same place as the gateway.
+Environment=PATH=%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.cargo/bin/river-irc-gateway serve
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
