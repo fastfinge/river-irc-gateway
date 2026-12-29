@@ -159,6 +159,39 @@ The settings most people change:
   live, when they are not on `PATH` and on `127.0.0.1:7509`.
 * `river.data_dir` — where the keys and tokens live.
 
+Streams are kept alive by the gateway itself, because a Freenet node restart
+does not kill them: the connection dies while the process keeps running and
+printing nothing. See [Stream lifetime](#stream-lifetime-and-node-restarts) for
+the three defences and the settings that tune them.
+
+## Stream lifetime and node restarts
+
+Restarting the Freenet node (an upgrade, a container restart) orphans every
+running stream: `riverctl message stream` keeps running, but its connection to
+the node is gone, so it delivers nothing and says nothing. An exit-based
+supervisor cannot see that, and the failure looks exactly like a quiet room.
+
+Three things cover it, innermost first:
+
+1. **A connection check.** Every 15 seconds, a running stream's own file
+   descriptors and the kernel's socket tables (`/proc`) are read; a stream with
+   no established connection to the node for two checks in a row is killed, and
+   the supervisor immediately starts a fresh one. This is what turns a node
+   restart into about twenty seconds of silence. Linux only; elsewhere steps 2
+   and 3 are the recovery.
+2. **A hard age bound** (`stream_max_age_secs`, default 300). Every stream is
+   recycled at that age, which recovers even a stream whose socket looks alive
+   but is not, and bounds the damage from anything the connection check cannot
+   see.
+3. **A node probe** (`node_probe_interval_secs`, default 20), which asks the
+   node for a websocket connection and, when the node was unreachable and is
+   answering again, restarts every stream at once.
+
+Because a recycle restarts the stream, `stream_initial_messages` (default 5)
+replays the last few messages so the seconds in between are not a hole. The
+gateway's de-duplication drops anything it has already shown, so a recycle
+does not repeat messages the clients have seen.
+
 ## Security notes
 
 * A session token is gateway access, not a River key: someone with the token can
@@ -182,8 +215,9 @@ The settings most people change:
   can close proof-of-work admission and invite people instead
   (`riverctl room config <room> --public-admission false`).
 * Direct messages are not bridged; rooms only.
-* No history replay: a client that joins sees messages from the moment its stream
-  started, not the room's history. (River's own history is in River.)
+* No history on connect: a client that joins sees messages from the moment its
+  stream started (plus the `stream_initial_messages` replayed when a stream is
+  recycled), not the room's history. (River's own history is in River.)
 * River's typing indicators and read receipts have no IRC equivalent and are
   dropped.
 * The gateway is one process per Freenet node, serving every persona from that

@@ -99,6 +99,9 @@ pub async fn serve(cfg: Arc<Config>, allow_empty: bool) -> Result<()> {
         });
     }
     spawn_refresh_loop(bridge.clone(), shutdown_rx.clone());
+    // The node watchdog: a restarted Freenet node orphans every stream without
+    // the stream processes noticing, so this is what brings relaying back.
+    tokio::spawn(bridge.clone().run_node_watchdog(shutdown_rx.clone()));
 
     // Catch SIGINT/SIGTERM so systemd's stop and a Ctrl-C both shut down
     // cleanly: clients get a QUIT rather than a dropped socket.

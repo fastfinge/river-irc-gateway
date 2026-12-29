@@ -107,6 +107,27 @@ pub struct RiverConfig {
     /// Polling interval, in milliseconds, when `subscribe` is false.
     #[serde(default = "default_poll_interval")]
     pub poll_interval_ms: u64,
+    /// Hard upper bound, in seconds, on the age of one `riverctl message
+    /// stream`. When a Freenet node restarts, the stream's connection to it
+    /// goes dead without the process noticing: it keeps spinning, printing
+    /// nothing and delivering nothing, so a supervisor that only reacts to
+    /// exits never learns. Reaching this age makes riverctl exit cleanly and
+    /// the supervisor start a fresh stream. 0 disables the bound (and then
+    /// `node_probe_interval_secs` is the only recovery path).
+    #[serde(default = "default_stream_max_age")]
+    pub stream_max_age_secs: u64,
+    /// How many recent messages a restarted stream replays, so the seconds
+    /// between the old stream and the new one are not a hole. The bridge
+    /// drops the ones it has already shown (see `recent_message_ids`), so
+    /// this costs nothing but a little network traffic.
+    #[serde(default = "default_stream_initial_messages")]
+    pub stream_initial_messages: u64,
+    /// Seconds between checks that the Freenet node is answering on its
+    /// client API (`riverctl debug websocket`). A node that went away and
+    /// came back has orphaned every stream, so a recovery restarts them all
+    /// at once. 0 disables the probe.
+    #[serde(default = "default_node_probe_interval")]
+    pub node_probe_interval_secs: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -214,6 +235,15 @@ fn default_roster_refresh() -> u64 {
 fn default_poll_interval() -> u64 {
     1000
 }
+fn default_stream_max_age() -> u64 {
+    300
+}
+fn default_stream_initial_messages() -> u64 {
+    5
+}
+fn default_node_probe_interval() -> u64 {
+    20
+}
 
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -245,7 +275,24 @@ impl Default for RiverConfig {
             roster_refresh_secs: default_roster_refresh(),
             subscribe: false,
             poll_interval_ms: default_poll_interval(),
+            stream_max_age_secs: default_stream_max_age(),
+            stream_initial_messages: default_stream_initial_messages(),
+            node_probe_interval_secs: default_node_probe_interval(),
         }
+    }
+}
+
+impl RiverConfig {
+    /// The node's client-API TCP port: taken from `node_url` when it names
+    /// one, else riverctl's own default. Only used to recognise a stream's
+    /// live connection to the node.
+    pub fn node_port(&self) -> u16 {
+        self.node_url
+            .as_deref()
+            .and_then(|url| url.rsplit(':').next())
+            .and_then(|tail| tail.split(['/', '?']).next())
+            .and_then(|port| port.parse().ok())
+            .unwrap_or(7509)
     }
 }
 
@@ -583,6 +630,11 @@ mod tests {
         assert!(cfg.server.require_auth);
         assert_eq!(cfg.river.riverctl, PathBuf::from("riverctl"));
         assert_eq!(cfg.river.stream_restart_delay_secs, 5);
+        // The two liveness bounds: a stream is recycled before it can go deaf
+        // forever, and the node is probed often enough to catch a restart.
+        assert_eq!(cfg.river.stream_max_age_secs, 300);
+        assert_eq!(cfg.river.stream_initial_messages, 5);
+        assert_eq!(cfg.river.node_probe_interval_secs, 20);
         assert!(cfg.personas.is_empty());
     }
 

@@ -440,6 +440,77 @@ impl Bridge {
         handles
     }
 
+    /// Stop every stream supervisor and start fresh ones.
+    ///
+    /// Needed when the *node* restarted: streams that ran through it are dead
+    /// even though their processes are alive and reporting nothing, so nothing
+    /// below this layer would ever notice.
+    pub async fn restart_streams(self: &Arc<Self>) {
+        {
+            let personas = self.personas.lock().await;
+            for persona in personas.values() {
+                if let Some(tx) = &persona.shutdown {
+                    let _ = tx.send(true);
+                }
+            }
+        }
+        // Let the supervisors kill their children. Restarting while an old
+        // stream is still running would relay every event twice (the dedupe
+        // ring catches messages, but not joins, edits or reactions).
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let handles = self.start_streams().await;
+        // The old handles are finished by now; this only keeps the new ones
+        // from being cancelled when the function returns.
+        drop(handles);
+    }
+
+    /// Watch the Freenet node and repair the streams when it comes back.
+    ///
+    /// A live node is also probed, so the operator learns the node went away
+    /// from the journal rather than from a quiet channel. While the node is
+    /// down the streams are left alone: they fail fast, the supervisor reports
+    /// it, and there is nothing to fix until the node answers again.
+    pub async fn run_node_watchdog(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
+        let secs = self.cfg.river.node_probe_interval_secs;
+        if secs == 0 {
+            tracing::info!("the node watchdog is disabled (node_probe_interval_secs = 0)");
+            return;
+        }
+        let interval = Duration::from_secs(secs.max(5));
+        let probe_dir = self.cfg.river.data_dir.clone();
+        let mut node_down = false;
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() { return; }
+                }
+                _ = tokio::time::sleep(interval) => {}
+            }
+            match self.ctl.websocket_probe(&probe_dir).await {
+                Ok(()) => {
+                    if node_down {
+                        tracing::info!(
+                            "the Freenet node is answering again; restarting every River stream \
+                             (a stream that lived through a node restart never delivers anything \
+                             again, whatever its process looks like)"
+                        );
+                        self.restart_streams().await;
+                        node_down = false;
+                    }
+                }
+                Err(e) => {
+                    if !node_down {
+                        tracing::warn!(
+                            "the Freenet node is not answering its client API ({e}); River \
+                             streams will deliver nothing until it returns"
+                        );
+                        node_down = true;
+                    }
+                }
+            }
+        }
+    }
+
     /// Re-read every room's roster and name, and rebuild the catalog.
     pub async fn refresh_catalog(self: &Arc<Self>) {
         let snapshot: Vec<PersonaSnapshot> = {
@@ -919,9 +990,18 @@ impl Bridge {
                     rapid_failures,
                     stderr_tail,
                     storm,
+                    recycled,
                 } => {
                     let expected = code == Some(75);
-                    if expected {
+                    if recycled {
+                        tracing::info!(
+                            persona,
+                            room,
+                            uptime_secs = uptime.as_secs(),
+                            "recycling the River stream at its age bound (a fresh connection \
+                             is how a stream deafened by a node restart comes back)"
+                        );
+                    } else if expected {
                         tracing::info!(
                             persona,
                             room,

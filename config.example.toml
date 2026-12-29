@@ -67,6 +67,33 @@ roster_refresh_secs = 300
 subscribe = false
 poll_interval_ms = 1000
 
+# --- Keeping the streams alive ---------------------------------------------
+# Restarting the Freenet node does not kill a running `riverctl message
+# stream`: its connection to the node dies and the process keeps running,
+# printing nothing and delivering nothing, forever. The connection check below
+# is what notices that within seconds; the settings here are the backstops.
+#
+# The connection check (built in, no setting): while a stream runs, its
+# connection to the node is checked every 15s by reading /proc; two checks
+# with no established connection to the node kill the stream, and the
+# supervisor immediately starts a fresh one.
+#
+# A hard age bound on one stream. 0 disables it, and then nothing recovers a
+# stream that somehow keeps a half-open connection.
+stream_max_age_secs = 300
+
+# Replay this many recent messages whenever a stream (re)starts. The seconds
+# between a dead stream and its replacement are otherwise a hole; the bridge
+# drops the replayed messages it has already shown, so this does not
+# double-post.
+stream_initial_messages = 5
+
+# Also ask the node itself (`riverctl debug websocket`) this often, and when
+# the node was unreachable and answers again, restart every stream at once.
+# A backstop for the connection check: it catches a node restart even if a
+# stream's socket survived it. 0 disables the probe.
+node_probe_interval_secs = 20
+
 # ---------------------------------------------------------------------------
 # Personas: one per River identity this gateway speaks as.
 #

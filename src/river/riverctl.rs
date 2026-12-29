@@ -16,6 +16,10 @@ use crate::config::RiverConfig;
 /// a wedged invocation must still not wedge the gateway.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(180);
 
+/// How long a node liveness probe may take. The node is local, so anything
+/// slower than this means it is not answering.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// A typed view of `riverctl room list --format json`.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
@@ -134,10 +138,19 @@ impl RiverCtl {
             .arg("stream")
             .arg(&spec.room);
         cmd.arg("--events").arg(&spec.events);
-        // Never replay history: a restarted stream would otherwise re-emit
-        // messages the gateway has already shown. Live-gap messages are
-        // covered by the roster/`message list` refresh instead.
-        cmd.arg("--initial-messages").arg("0");
+        // Replay a few recent messages on every (re)start: the seconds between
+        // a dead stream and its replacement are otherwise a hole, and the
+        // bridge drops anything it has already shown.
+        cmd.arg("--initial-messages")
+            .arg(cfg.stream_initial_messages.to_string());
+        // Never let one stream run forever. A node restart leaves the stream's
+        // connection dead while the process keeps running and reporting
+        // nothing, which no exit-based supervisor can see; this bounds that
+        // silence. See `stream_max_age_secs`.
+        if cfg.stream_max_age_secs > 0 {
+            cmd.arg("--timeout")
+                .arg(cfg.stream_max_age_secs.to_string());
+        }
         if cfg.subscribe {
             cmd.arg("--subscribe");
         } else {
@@ -281,6 +294,59 @@ impl RiverCtl {
                 &trimmed.chars().take(200).collect::<String>()
             )
         })
+    }
+
+    /// Ask the node to open a websocket, the cheapest way to answer "is the
+    /// node actually there?". A restart is what breaks long-lived streams
+    /// (their connection dies while they keep running), so the watchdog uses
+    /// this to notice the node was away and come back.
+    ///
+    /// Uses its own short timeout: a probe that hangs must not wedge the
+    /// watchdog loop.
+    pub async fn websocket_probe(&self, config_dir: &Path) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Probe {
+            #[serde(default)]
+            status: String,
+            #[serde(default)]
+            message: Option<String>,
+        }
+        let mut cmd = self.command(config_dir);
+        cmd.args(["-f", "json", "debug", "websocket"]);
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        let out = tokio::time::timeout(PROBE_TIMEOUT, cmd.output())
+            .await
+            .map_err(|_| anyhow!("riverctl debug websocket timed out"))?
+            .with_context(|| "running `riverctl debug websocket`")?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success() {
+            bail!(
+                "riverctl debug websocket failed: {}",
+                if stderr.trim().is_empty() {
+                    stdout.trim().to_string()
+                } else {
+                    stderr.trim().to_string()
+                }
+            );
+        }
+        match serde_json::from_str::<Probe>(stdout.trim()) {
+            Ok(probe) if probe.status == "success" => Ok(()),
+            Ok(probe) => bail!(
+                "riverctl debug websocket reported {}: {}",
+                if probe.status.is_empty() {
+                    "an unknown status"
+                } else {
+                    &probe.status
+                },
+                probe.message.unwrap_or_default()
+            ),
+            Err(_) => {
+                // Older riverctl may print prose; a zero exit is good enough.
+                Ok(())
+            }
+        }
     }
 
     /// Export the persona's identity token, so it can be moved into River's
@@ -573,5 +639,113 @@ mod tests {
             assert!(STREAM_EVENTS.split(',').any(|k| k == kind), "{kind}");
         }
         assert!(!STREAM_EVENTS.contains("all"));
+    }
+
+    /// The stream command must carry both liveness bounds: the age bound that
+    /// ends a stream the node left deaf, and the replay that covers the gap
+    /// while the replacement connects.
+    #[test]
+    fn the_stream_command_carries_the_age_bound_and_replay() {
+        let cfg = RiverConfig {
+            stream_max_age_secs: 300,
+            stream_initial_messages: 5,
+            ..Default::default()
+        };
+        let ctl = RiverCtl::from_config(&cfg);
+        let cmd = ctl.stream_command(&spec_for_test(), &cfg);
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let pair = |flag: &str| {
+            args.iter()
+                .position(|a| a == flag)
+                .and_then(|i| args.get(i + 1))
+                .cloned()
+        };
+        assert_eq!(pair("--timeout").as_deref(), Some("300"));
+        assert_eq!(pair("--initial-messages").as_deref(), Some("5"));
+    }
+
+    /// With the age bound turned off, `--timeout` must not be passed: that is
+    /// what "0 disables it" has to mean to riverctl.
+    #[test]
+    fn an_age_bound_of_zero_is_not_passed_to_riverctl() {
+        let cfg = RiverConfig {
+            stream_max_age_secs: 0,
+            ..Default::default()
+        };
+        let ctl = RiverCtl::from_config(&cfg);
+        let cmd = ctl.stream_command(&spec_for_test(), &cfg);
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args.iter().any(|a| a == "--timeout"));
+    }
+
+    fn spec_for_test() -> crate::river::StreamSpec {
+        crate::river::StreamSpec {
+            persona: "sam".into(),
+            room: "ROOM".into(),
+            config_dir: PathBuf::from("/tmp/does-not-matter"),
+            events: STREAM_EVENTS.to_string(),
+        }
+    }
+
+    fn fake_riverctl(body: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-riverctl");
+        std::fs::write(&script, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = std::fs::metadata(&script).unwrap().permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(&script, p).unwrap();
+        }
+        (dir, script)
+    }
+
+    /// The probe treats the node's own success reply as "up".
+    #[tokio::test]
+    async fn the_node_probe_accepts_a_successful_websocket() {
+        let (_dir, script) = fake_riverctl(
+            "#!/bin/sh\necho '{\"status\":\"success\",\"message\":\"WebSocket connection successful\"}'\n",
+        );
+        let cfg = RiverConfig {
+            riverctl: script,
+            ..Default::default()
+        };
+        let ctl = RiverCtl::from_config(&cfg);
+        assert!(ctl.websocket_probe(&cfg.data_dir).await.is_ok());
+    }
+
+    /// A node that is not there fails the probe: a non-zero exit, or a
+    /// success exit with a failure status.
+    #[tokio::test]
+    async fn the_node_probe_reports_a_node_that_is_not_answering() {
+        let (_dir, script) = fake_riverctl("#!/bin/sh\necho 'connection refused' >&2\nexit 1\n");
+        let cfg = RiverConfig {
+            riverctl: script,
+            ..Default::default()
+        };
+        let ctl = RiverCtl::from_config(&cfg);
+        let err = ctl.websocket_probe(&cfg.data_dir).await.unwrap_err();
+        assert!(
+            err.to_string().contains("connection refused"),
+            "the node's own error should reach the log: {err}"
+        );
+
+        let (_dir2, script2) =
+            fake_riverctl("#!/bin/sh\necho '{\"status\": \"error\", \"message\": \"nope\"}'\n");
+        let cfg2 = RiverConfig {
+            riverctl: script2,
+            ..Default::default()
+        };
+        let ctl2 = RiverCtl::from_config(&cfg2);
+        assert!(ctl2.websocket_probe(&cfg2.data_dir).await.is_err());
     }
 }
