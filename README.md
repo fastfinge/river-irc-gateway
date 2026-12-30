@@ -22,6 +22,12 @@ Tested against `riverctl` 0.2.38 and a Freenet v1.0.0 node.
   nicknames are sanitized (emoji-only names become `user-<hash>`), and each
   member also shows its River member id, so two people with similar names stay
   distinguishable.
+* A persona's IRC connection may claim the nickname of its **own** River
+  identity (the one it signs messages with). While the connection is up, it
+  fronts that identity: NAMES lists the connection instead of the River
+  presence, and WHOIS finds the connection first. When it disconnects, the
+  River presence simply returns. A nickname used by *someone else's* River
+  identity stays blocked, so one human can never appear as another.
 * A River **message** is a `PRIVMSG`, with IRCv3 `time` and `msgid` tags, split
   into `[1/2]`-style chunks if it is longer than an IRC line.
 * A River **reply** is a `PRIVMSG` carrying the `+draft/reply` its message was

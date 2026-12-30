@@ -109,6 +109,20 @@ impl Catalog {
             .find(|m| irc_lower(&m.nick) == lower)
     }
 
+    /// Does a nickname collide with a River member this persona may not
+    /// impersonate? A member that *is* the persona's own River identity does
+    /// not block that persona's connection from claiming the nickname; every
+    /// other member (including members with no persona) does.
+    pub fn nick_taken_by_other_member(&self, nick: &str, persona: Option<&str>) -> bool {
+        let lower = irc_lower(nick);
+        self.channels.iter().any(|c| {
+            c.members.iter().any(|m| {
+                irc_lower(&m.nick) == lower
+                    && !matches!((persona, m.persona.as_deref()), (Some(a), Some(b)) if a == b)
+            })
+        })
+    }
+
     pub fn member_by_key(&self, channel_lower: &str, verifying_key: &str) -> Option<&MemberView> {
         self.channel(channel_lower)?
             .members
@@ -2331,6 +2345,63 @@ mod tests {
         let conns = dedupe.take_own("R", "42").unwrap();
         assert!(conns.contains(&7) && conns.contains(&9));
         assert!(dedupe.take_own("R", "42").is_none(), "taken once");
+    }
+
+    fn member(nick: &str, persona: Option<&str>) -> MemberView {
+        MemberView {
+            verifying_key: format!("key-{nick}"),
+            member_id: format!("id-{nick}"),
+            nickname: nick.to_string(),
+            nick: nick.to_string(),
+            persona: persona.map(str::to_string),
+            room: "R".to_string(),
+            room_name: None,
+            provisional: false,
+        }
+    }
+
+    fn catalog_with(members: Vec<MemberView>) -> Catalog {
+        Catalog {
+            channels: vec![ChannelEntry {
+                channel: "#c".to_string(),
+                room: "R".to_string(),
+                room_name: None,
+                topic: String::new(),
+                visible_to: vec!["sam".to_string()],
+                anonymous: false,
+                members,
+            }],
+            status: vec![],
+        }
+    }
+
+    #[test]
+    fn own_river_identity_does_not_block_the_personas_nick() {
+        let cat = catalog_with(vec![member("fastfinge", Some("sam"))]);
+        assert!(!cat.nick_taken_by_other_member("fastfinge", Some("sam")));
+        assert!(cat.nick_taken_by_other_member("fastfinge", None));
+        assert!(cat.nick_taken_by_other_member("fastfinge", Some("other")));
+    }
+
+    #[test]
+    fn a_strangers_river_nick_blocks_everyone() {
+        let cat = catalog_with(vec![member("Moose", None)]);
+        assert!(cat.nick_taken_by_other_member("Moose", Some("sam")));
+        assert!(cat.nick_taken_by_other_member("Moose", None));
+        // A stranger blocks even when the claiming persona has its own
+        // member elsewhere in the catalog under a different nick.
+        let cat2 = catalog_with(vec![
+            member("Moose", None),
+            member("fastfinge", Some("sam")),
+        ]);
+        assert!(cat2.nick_taken_by_other_member("Moose", Some("sam")));
+        assert!(!cat2.nick_taken_by_other_member("fastfinge", Some("sam")));
+    }
+
+    #[test]
+    fn nick_claims_fold_case_like_irc() {
+        let cat = catalog_with(vec![member("FastFinge", Some("sam"))]);
+        assert!(!cat.nick_taken_by_other_member("fastfinge", Some("sam")));
     }
 
     #[test]

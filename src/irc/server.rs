@@ -1388,18 +1388,26 @@ impl Server {
             // each new client hangs before its first reply, and shutdown
             // hangs in `disconnect_all`. A persona never changes mid
             // connection, so reading it a moment early is safe.
-            // This persona is read *before* the registry lock below: it takes
-            // the same mutex, and awaiting it while holding the guard is a
-            // self-deadlock that freezes every connection on the gateway —
-            // each new client hangs before its first reply, and shutdown
-            // hangs in `disconnect_all`. A persona never changes mid
-            // connection, so reading it a moment early is safe.
-            let my_persona = self.persona_of(id).await;
+            let mut my_persona = self.persona_of(id).await;
+            if my_persona.is_none() {
+                // Pre-registration NICK (the normal client order): the persona
+                // is not on the client yet, but a PASS token is. Resolve it so
+                // a persona can claim its own River nickname before the
+                // welcome burst. Maybe_register resolves the same token again
+                // and stores it, so this only reads it a moment early.
+                let token = {
+                    let reg = self.reg.lock().await;
+                    reg.clients.get(&id).and_then(|c| c.pass.clone())
+                };
+                if let Some(token) = token {
+                    my_persona = self.resolve_persona(&token).await;
+                }
+            }
             let taken = {
                 let reg = self.reg.lock().await;
                 if let Some(other) = reg.conn_by_nick(requested) {
                     let owner = reg.clients.get(&other).and_then(|c| c.persona.clone());
-                    match (owner, my_persona) {
+                    match (owner.as_deref(), my_persona.as_deref()) {
                         (Some(a), Some(b)) if a == b => false, // same persona: allow
                         _ => true,
                     }
@@ -1416,8 +1424,17 @@ impl Server {
                 .await;
                 return Ok(());
             }
-            // A River member's display nickname is also taken.
-            if self.nick_is_a_river_member(requested).await {
+            // A River member's display nickname is also taken — unless every
+            // member using it is this connection's own River identity. A
+            // persona's IRC connection may claim the nickname its River
+            // presence uses: while the connection is up, it fronts that
+            // identity (NAMES lists connections before members and skips the
+            // duplicate, and WHOIS finds the connection first). When the
+            // connection leaves, the River presence simply returns.
+            if self
+                .nick_taken_by_other_river_member(requested, my_persona.as_deref())
+                .await
+            {
                 self.numeric_to(
                     id,
                     numeric::ERR_NICKNAMEINUSE,
@@ -1681,14 +1698,13 @@ impl Server {
         reg.clients.get(&id).and_then(|c| c.persona.clone())
     }
 
-    async fn nick_is_a_river_member(&self, nick: &str) -> bool {
+    /// A River member's display nickname blocks that nick for any connection
+    /// that is not the persona the member belongs to. The persona's own
+    /// connections may claim it; see `Catalog::nick_taken_by_other_member`.
+    async fn nick_taken_by_other_river_member(&self, nick: &str, persona: Option<&str>) -> bool {
         let lower = protocol::irc_lower(nick);
         let catalog = self.catalog.read().unwrap_or_else(|e| e.into_inner());
-        catalog.channels.iter().any(|c| {
-            c.members
-                .iter()
-                .any(|m| protocol::irc_lower(&m.nick) == lower)
-        })
+        catalog.nick_taken_by_other_member(&lower, persona)
     }
 
     async fn channels_of(&self, id: ConnId) -> Vec<String> {
