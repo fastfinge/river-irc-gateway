@@ -411,8 +411,34 @@ pub const SUPPORTED_CAPS: &[&str] = &[
     "server-time",
     "batch",
     "labeled-response",
+    "standard-replies",
+    "draft/message-redaction",
     "sasl",
 ];
+
+/// The tags that make replies, reactions and edits work, in every name they
+/// have been given.
+///
+/// The IRCv3 `reply` client tag is final, so its name is `+reply`; the versions
+/// in the wild (The Lounge, gamja, Halloy, WeeChat) were written against the
+/// work-in-progress name `+draft/reply`, and clients ignore tags they do not
+/// know, so the gateway sends both. Reactions are still a work in progress and
+/// the spec insists on the draft prefix, so `+draft/react` and `+draft/unreact`
+/// are the only names to use there. Editing has no ratified name at all: the
+/// convention clients implement is `+draft/edit=<msgid>` on the replacement
+/// `PRIVMSG`, which is what this gateway sends and accepts.
+pub const TAG_REPLY: &str = "+reply";
+pub const TAG_DRAFT_REPLY: &str = "+draft/reply";
+pub const TAG_DRAFT_REACT: &str = "+draft/react";
+pub const TAG_DRAFT_UNREACT: &str = "+draft/unreact";
+pub const TAG_DRAFT_EDIT: &str = "+draft/edit";
+
+/// The tag names a client may use for the same meaning, ours first. A client
+/// that speaks the final name rather than the draft one is just as correct.
+pub const REPLY_TAGS: &[&str] = &[TAG_DRAFT_REPLY, TAG_REPLY];
+pub const REACT_TAGS: &[&str] = &[TAG_DRAFT_REACT, "+react"];
+pub const UNREACT_TAGS: &[&str] = &[TAG_DRAFT_UNREACT, "+unreact"];
+pub const EDIT_TAGS: &[&str] = &[TAG_DRAFT_EDIT, "+edit", "draft/edit"];
 
 /// The `sasl` capability's value (`sasl=PLAIN`).
 pub const SASL_MECHS: &str = "PLAIN";

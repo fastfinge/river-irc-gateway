@@ -31,6 +31,16 @@ use crate::irc::protocol::{self, numeric, split_for_irc, Message, SASL_MECHS, SU
 /// How often the housekeeping pass runs (idle pings, timeouts).
 const TICK: Duration = Duration::from_secs(5);
 
+/// The first of `names` that a message carries a tag for, under any of them.
+///
+/// Clients disagree about the spelling of the same meaning — the IRCv3 `reply`
+/// tag is final as `+reply` while the clients in the wild send `+draft/reply` —
+/// so input is read under every name and output sent under the ones the client
+/// is most likely to understand.
+fn first_tag<'a>(msg: &'a Message, names: &[&str]) -> Option<&'a str> {
+    names.iter().find_map(|name| msg.get_tag(name))
+}
+
 /// A nickname/host pair for something that happened in River. River members
 /// are not IRC clients, so their `nick!user@host` is synthesized.
 #[derive(Debug, Clone)]
@@ -70,12 +80,50 @@ pub enum BridgeCommand {
         /// echo — and so must not see the River copy as well.
         skip_conns: HashSet<ConnId>,
     },
-    /// An out-of-band notice in a channel: an edit, a delete, a reaction, a
-    /// ban, a rename.
+    /// An out-of-band notice in a channel: a ban, a rename, a room change.
     RiverEvent {
         channel: String,
         from: Option<NickSpec>,
         text: String,
+    },
+    /// A message was edited in River: `text` replaces `target`'s body.
+    ///
+    /// Clients that negotiated `message-tags` get the IRCv3 form — a `PRIVMSG`
+    /// carrying `+draft/edit=<target>` — and everyone else gets `notice`, the
+    /// readable line, because the tag form is invisible without the capability
+    /// and a plain second `PRIVMSG` would read as a repeat rather than a
+    /// correction.
+    RiverEdit {
+        channel: String,
+        from: NickSpec,
+        target: String,
+        text: String,
+        time: Option<String>,
+        notice: Option<String>,
+    },
+    /// A message was deleted in River.
+    ///
+    /// Clients that negotiated `draft/message-redaction` get `REDACT`, which is
+    /// what the capability is for, and everyone else gets `notice`.
+    RiverRedact {
+        channel: String,
+        from: NickSpec,
+        target: String,
+        reason: String,
+        notice: Option<String>,
+    },
+    /// One member's reaction to one message: a `TAGMSG` carrying
+    /// `+draft/react` (or `+draft/unreact`) and the `+draft/reply` it acts on,
+    /// for clients that negotiated `message-tags`.
+    RiverReaction {
+        channel: String,
+        from: NickSpec,
+        target: String,
+        emoji: String,
+        remove: bool,
+        /// The readable one-line summary, sent to clients that cannot render
+        /// the tag form (and to everyone when `ircv3_fallback_notices` is on).
+        notice: Option<String>,
     },
     RiverJoin {
         channel: String,
@@ -418,8 +466,22 @@ impl Server {
     /// which happens as soon as the writer task stops.
     async fn raw_send(&self, id: ConnId, msg: Message) {
         let reg = self.reg.lock().await;
-        if let Some(client) = reg.clients.get(&id) {
-            client.send(msg);
+        match reg.clients.get(&id) {
+            Some(client) => {
+                if !client.send(msg) {
+                    // The queue being closed means the writer task is gone, so
+                    // the socket is dead and the read loop will clean up. A full
+                    // queue is a client this far behind; both are reported, not
+                    // silently swallowed.
+                    tracing::warn!(
+                        conn = id,
+                        "dropping an outbound line: the client's write queue is full or gone"
+                    );
+                }
+            }
+            None => {
+                tracing::debug!(conn = id, "dropping an outbound line: no such connection");
+            }
         }
     }
 
@@ -529,22 +591,69 @@ impl Server {
         }
     }
 
-    async fn broadcast_tagged(
-        &self,
-        channel_lower: &str,
-        msg: Message,
-        except: Option<ConnId>,
-        skip: &HashSet<ConnId>,
-    ) {
-        let targets = {
-            let reg = self.reg.lock().await;
-            reg.clients_in(channel_lower)
-        };
-        for id in targets {
-            if Some(id) == except || skip.contains(&id) {
+    /// Send `msg` to each connection, skipping the ones in `skip`.
+    async fn send_to_many(&self, ids: &[ConnId], skip: &HashSet<ConnId>, msg: &Message) {
+        for id in ids {
+            if skip.contains(id) {
                 continue;
             }
-            self.raw_send(id, msg.clone()).await;
+            self.raw_send(*id, msg.clone()).await;
+        }
+    }
+
+    /// The members of a channel, split into those that negotiated every one of
+    /// `caps` and those that did not.
+    ///
+    /// Every IRCv3 tag and command below is only legal for a client that asked
+    /// for it: a `TAGMSG` or a `REDACT` sent to a client that never negotiated
+    /// the capability is at best ignored and at worst a protocol error, so the
+    /// two groups are rendered differently.
+    async fn members_with_caps(
+        &self,
+        channel_lower: &str,
+        caps: &[&str],
+    ) -> (Vec<ConnId>, Vec<ConnId>) {
+        let reg = self.reg.lock().await;
+        let mut with = Vec::new();
+        let mut without = Vec::new();
+        for id in reg.clients_in(channel_lower) {
+            match reg.clients.get(&id) {
+                Some(client) if caps.iter().all(|cap| client.has_cap(cap)) => with.push(id),
+                _ => without.push(id),
+            }
+        }
+        (with, without)
+    }
+
+    /// Who gets the readable fallback line for an event whose tag form went to
+    /// `tagged`: always the members that cannot render the tag form, and all of
+    /// them when `ircv3_fallback_notices` is on.
+    fn notice_targets(&self, tagged: &[ConnId], untagged: &[ConnId]) -> Vec<ConnId> {
+        if self.cfg.server.ircv3_fallback_notices {
+            tagged
+                .iter()
+                .chain(untagged.iter())
+                .copied()
+                .collect::<Vec<ConnId>>()
+        } else {
+            untagged.to_vec()
+        }
+    }
+
+    /// A readable `NOTICE` in a channel, for clients that cannot render the
+    /// IRCv3 form of an event.
+    async fn fallback_notice(&self, channel: &str, notice: Option<&String>, targets: &[ConnId]) {
+        let Some(notice) = notice else {
+            return;
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let prefix = self.cfg.server.name.clone();
+        for part in split_for_irc(notice, self.cfg.server.line_split_bytes) {
+            let msg =
+                Message::with_params("NOTICE", [channel.to_string(), part]).prefix(prefix.clone());
+            self.send_to_many(targets, &HashSet::new(), &msg).await;
         }
     }
 
@@ -563,19 +672,38 @@ impl Server {
             } => {
                 let lower = protocol::irc_lower(&channel);
                 let skip: HashSet<ConnId> = skip_conns;
+                // Tags are only legal for a client that negotiated
+                // `message-tags`, so the line is built twice: with the tags the
+                // replies and reactions below refer to, and plain for everyone
+                // else.
+                let (tagged, plain) = self.members_with_caps(&lower, &["message-tags"]).await;
+                tracing::debug!(
+                    channel = %channel,
+                    tagged = ?tagged,
+                    plain = ?plain,
+                    skip = ?skip,
+                    "relaying a River message"
+                );
                 for part in split_for_irc(&text, self.cfg.server.line_split_bytes) {
-                    let mut msg = Message::with_params("PRIVMSG", [channel.clone(), part])
+                    let base = Message::with_params("PRIVMSG", [channel.clone(), part.clone()])
                         .prefix(from.prefix());
+                    let mut with_tags = base.clone();
                     if let Some(t) = &time {
-                        msg = msg.tag("time", t.clone());
+                        with_tags = with_tags.tag("time", t.clone());
                     }
                     if let Some(id) = &msgid {
-                        msg = msg.tag("msgid", id.clone());
+                        with_tags = with_tags.tag("msgid", id.clone());
                     }
                     if let Some(r) = &reply_to {
-                        msg = msg.tag("+draft/reply", r.clone());
+                        // Both names for the reply tag: the IRCv3 one is final,
+                        // and the clients in the wild were written against the
+                        // draft name. A client ignores the one it does not know.
+                        with_tags = with_tags
+                            .tag(protocol::TAG_DRAFT_REPLY, r.clone())
+                            .tag(protocol::TAG_REPLY, r.clone());
                     }
-                    self.broadcast_tagged(&lower, msg, None, &skip).await;
+                    self.send_to_many(&tagged, &skip, &with_tags).await;
+                    self.send_to_many(&plain, &skip, &base).await;
                 }
             }
             BridgeCommand::RiverEvent {
@@ -593,6 +721,86 @@ impl Server {
                         Message::with_params("NOTICE", [channel.clone(), part]).prefix(prefix);
                     self.broadcast(&lower, msg, None).await;
                 }
+            }
+            BridgeCommand::RiverEdit {
+                channel,
+                from,
+                target,
+                text,
+                time,
+                notice,
+            } => {
+                let lower = protocol::irc_lower(&channel);
+                let (tagged, plain) = self.members_with_caps(&lower, &["message-tags"]).await;
+                for part in split_for_irc(&text, self.cfg.server.line_split_bytes) {
+                    let mut msg = Message::with_params("PRIVMSG", [channel.clone(), part])
+                        .prefix(from.prefix())
+                        .tag(protocol::TAG_DRAFT_EDIT, target.clone());
+                    if let Some(t) = &time {
+                        msg = msg.tag("time", t.clone());
+                    }
+                    self.send_to_many(&tagged, &HashSet::new(), &msg).await;
+                }
+                let targets = self.notice_targets(&tagged, &plain);
+                self.fallback_notice(&channel, notice.as_ref(), &targets)
+                    .await;
+            }
+            BridgeCommand::RiverRedact {
+                channel,
+                from,
+                target,
+                reason,
+                notice,
+            } => {
+                let lower = protocol::irc_lower(&channel);
+                // Redaction is its own capability on top of `message-tags`: the
+                // spec says a `REDACT` must not be forwarded to a client that
+                // did not negotiate it.
+                let (tagged, plain) = self
+                    .members_with_caps(&lower, &["message-tags", "draft/message-redaction"])
+                    .await;
+                let msg = Message::with_params(
+                    "REDACT",
+                    [channel.clone(), target.clone(), reason.clone()],
+                )
+                .prefix(from.prefix())
+                .tag("time", crate::auth::now_iso8601());
+                self.send_to_many(&tagged, &HashSet::new(), &msg).await;
+                let targets = self.notice_targets(&tagged, &plain);
+                self.fallback_notice(&channel, notice.as_ref(), &targets)
+                    .await;
+            }
+            BridgeCommand::RiverReaction {
+                channel,
+                from,
+                target,
+                emoji,
+                remove,
+                notice,
+            } => {
+                let lower = protocol::irc_lower(&channel);
+                let (tagged, plain) = self.members_with_caps(&lower, &["message-tags"]).await;
+                // The spec's own examples carry the reaction and the
+                // `+draft/reply` naming the message it acts on, and nothing
+                // else: a `TAGMSG` is deliberately bodiless, so a client that
+                // does not render it shows nothing at all. That is why the
+                // readable line below exists.
+                let msg = Message::with_params("TAGMSG", [channel.clone()])
+                    .prefix(from.prefix())
+                    .tag("time", crate::auth::now_iso8601())
+                    .tag(protocol::TAG_DRAFT_REPLY, target.clone())
+                    .tag(
+                        if remove {
+                            protocol::TAG_DRAFT_UNREACT
+                        } else {
+                            protocol::TAG_DRAFT_REACT
+                        },
+                        emoji.clone(),
+                    );
+                self.send_to_many(&tagged, &HashSet::new(), &msg).await;
+                let targets = self.notice_targets(&tagged, &plain);
+                self.fallback_notice(&channel, notice.as_ref(), &targets)
+                    .await;
             }
             BridgeCommand::RiverJoin { channel, who } => {
                 let lower = protocol::irc_lower(&channel);
@@ -733,7 +941,8 @@ impl Server {
                 }
                 Ok(())
             }
-            "TAGMSG" => Ok(()),
+            "TAGMSG" => self.handle_tagmsg(id, &msg).await,
+            "REDACT" => self.handle_redact(id, &msg).await,
             "VERSION" => {
                 self.numeric_to(
                     id,
@@ -1876,6 +2085,38 @@ impl Server {
         Ok(())
     }
 
+    /// Is this connection in that channel?
+    async fn in_channel(&self, id: ConnId, channel_lower: &str) -> bool {
+        let reg = self.reg.lock().await;
+        reg.clients
+            .get(&id)
+            .map(|c| c.channels.contains(channel_lower))
+            .unwrap_or(false)
+    }
+
+    /// Report a failed command with the IRCv3 standard reply (`FAIL`) to a
+    /// client that negotiated `standard-replies`, and with a notice from the
+    /// `river` bot to one that did not.
+    async fn command_failed(
+        &self,
+        id: ConnId,
+        command: &str,
+        code: &str,
+        context: &[&str],
+        description: &str,
+    ) {
+        if self.has_cap(id, "standard-replies").await {
+            let mut params: Vec<String> = vec![command.to_string(), code.to_string()];
+            params.extend(context.iter().map(|s| s.to_string()));
+            params.push(description.to_string());
+            let msg = Message::with_params("FAIL", params).prefix(self.cfg.server.name.clone());
+            self.raw_send(id, msg).await;
+        } else {
+            self.raw_notice(id, "river", &format!("{command}: {description}"))
+                .await;
+        }
+    }
+
     async fn handle_privmsg(&self, id: ConnId, msg: &Message) -> Result<()> {
         let Some(target) = msg.param(0) else {
             self.numeric_to(
@@ -1887,6 +2128,25 @@ impl Server {
             return Ok(());
         };
         let text = msg.trailing_from(1);
+        // An IRCv3 edit is a `PRIVMSG` carrying `+draft/edit=<msgid>`: the body
+        // is the replacement text for that message.
+        if let Some(edited) = first_tag(msg, protocol::EDIT_TAGS) {
+            if target.starts_with('#') {
+                if text.trim().is_empty() {
+                    self.command_failed(
+                        id,
+                        "EDIT",
+                        "INVALID_EDIT",
+                        &[target],
+                        "An edit needs the replacement text",
+                    )
+                    .await;
+                } else {
+                    self.edit_message(id, target, edited, &text).await?;
+                }
+                return Ok(());
+            }
+        }
         if text.trim().is_empty() {
             self.numeric_to(id, numeric::ERR_NOTEXTTOSEND, &["No text to send"])
                 .await;
@@ -1901,7 +2161,10 @@ impl Server {
         {
             self.control_command(id, &text).await
         } else if target.starts_with('#') {
-            self.send_to_channel(id, target, &text).await
+            // `+draft/reply` (and the final `+reply`) name the message this one
+            // answers, so River records a real reply rather than a paste.
+            let reply_to = first_tag(msg, protocol::REPLY_TAGS).map(|s| s.to_string());
+            self.send_to_channel(id, target, &text, reply_to).await
         } else if protocol::irc_lower(target) == "river" {
             self.control_command(id, &text).await
         } else {
@@ -1915,16 +2178,15 @@ impl Server {
         }
     }
 
-    async fn send_to_channel(&self, id: ConnId, target: &str, text: &str) -> Result<()> {
+    async fn send_to_channel(
+        &self,
+        id: ConnId,
+        target: &str,
+        text: &str,
+        reply_to: Option<String>,
+    ) -> Result<()> {
         let lower = protocol::irc_lower(target);
-        let in_channel = {
-            let reg = self.reg.lock().await;
-            reg.clients
-                .get(&id)
-                .map(|c| c.channels.contains(&lower))
-                .unwrap_or(false)
-        };
-        if !in_channel {
+        if !self.in_channel(id, &lower).await {
             self.numeric_to(
                 id,
                 numeric::ERR_CANNOTSENDTOCHAN,
@@ -1938,11 +2200,23 @@ impl Server {
         let nick = self.nick_of(id).await;
 
         // Local echo to other IRC clients is immediate; River is the slower
-        // path and the bridge de-duplicates the returning copy.
+        // path and the bridge de-duplicates the returning copy. The reply tag
+        // goes along with it for clients that can use it, so a reply reads as a
+        // reply the moment it is sent rather than only once River echoes it.
         let prefix = self.self_prefix(id).await;
-        let local = Message::with_params("PRIVMSG", [display.clone(), text.to_string()])
+        let mut skip = HashSet::new();
+        skip.insert(id);
+        let (tagged, plain) = self.members_with_caps(&lower, &["message-tags"]).await;
+        let base = Message::with_params("PRIVMSG", [display.clone(), text.to_string()])
             .prefix(prefix.clone());
-        self.broadcast(&lower, local, Some(id)).await;
+        let mut with_tags = base.clone().tag("time", crate::auth::now_iso8601());
+        if let Some(r) = &reply_to {
+            with_tags = with_tags
+                .tag(protocol::TAG_DRAFT_REPLY, r.clone())
+                .tag(protocol::TAG_REPLY, r.clone());
+        }
+        self.send_to_many(&tagged, &skip, &with_tags).await;
+        self.send_to_many(&plain, &skip, &base).await;
 
         let (tx, rx) = oneshot::channel();
         let sent = self
@@ -1953,6 +2227,7 @@ impl Server {
                 channel: display.clone(),
                 nick,
                 text: text.to_string(),
+                reply_to: reply_to.clone(),
                 reply: tx,
             })
             .await;
@@ -1973,12 +2248,17 @@ impl Server {
                 if self.has_cap(id, "echo-message").await {
                     let mut echo =
                         Message::with_params("PRIVMSG", [display, text.to_string()]).prefix(prefix);
-                    echo = echo.tag("time", crate::auth::now_iso8601());
-                    if let Some(mid) = &message_id {
-                        echo = echo.tag("msgid", mid.clone());
+                    if self.has_cap(id, "message-tags").await {
+                        echo = echo.tag("time", crate::auth::now_iso8601());
+                        if let Some(mid) = &message_id {
+                            echo = echo.tag("msgid", mid.clone());
+                        }
+                        if let Some(r) = &reply_to {
+                            echo = echo
+                                .tag(protocol::TAG_DRAFT_REPLY, r.clone())
+                                .tag(protocol::TAG_REPLY, r.clone());
+                        }
                     }
-                    let nick = self.nick_of(id).await;
-                    let _ = nick;
                     self.raw_send(id, echo).await;
                 }
             }
@@ -1997,12 +2277,217 @@ impl Server {
         Ok(())
     }
 
+    /// Tell every other client in a channel about one write that River accepted.
+    /// Used for the edits, deletions and reactions the bridge performs on
+    /// behalf of a client: the client's own view is its own business, and the
+    /// River echo covers everyone else.
+    async fn write_refused(&self, id: ConnId, what: &str, reason: &str) {
+        self.raw_notice(id, "river", &format!("River refused the {what}: {reason}"))
+            .await;
+    }
+
+    /// `PRIVMSG` with `+draft/edit`: replace the text of a message.
+    async fn edit_message(&self, id: ConnId, target: &str, msgid: &str, text: &str) -> Result<()> {
+        let lower = protocol::irc_lower(target);
+        if !self.in_channel(id, &lower).await {
+            self.numeric_to(
+                id,
+                numeric::ERR_CANNOTSENDTOCHAN,
+                &[target, "You are not on that channel"],
+            )
+            .await;
+            return Ok(());
+        }
+        let (tx, rx) = oneshot::channel();
+        let sent = self
+            .bridge
+            .send(BridgeRequest::Edit {
+                persona: self.persona_of(id).await,
+                channel: self.channel_display(target),
+                target: msgid.to_string(),
+                text: text.to_string(),
+                reply: tx,
+            })
+            .await;
+        if sent.is_err() {
+            self.raw_notice(
+                id,
+                "river",
+                "The River bridge is not running; edit not sent.",
+            )
+            .await;
+            return Ok(());
+        }
+        match rx.await {
+            Ok(SendOutcome::Sent { .. }) => {}
+            Ok(SendOutcome::Refused { reason }) => {
+                // River only lets its author edit a message, and says why.
+                self.command_failed(id, "EDIT", "EDIT_FORBIDDEN", &[target, msgid], &reason)
+                    .await;
+            }
+            Err(_) => {
+                self.write_refused(id, "edit", "no answer from the bridge")
+                    .await
+            }
+        }
+        Ok(())
+    }
+
+    /// `REDACT <target> <msgid> [reason]`: delete a message.
+    ///
+    /// River's delete carries no reason of its own, so a reason a client sends
+    /// is accepted and dropped rather than refused.
+    async fn redact_message(&self, id: ConnId, target: &str, msgid: &str) -> Result<()> {
+        let lower = protocol::irc_lower(target);
+        if !self.in_channel(id, &lower).await {
+            self.numeric_to(
+                id,
+                numeric::ERR_CANNOTSENDTOCHAN,
+                &[target, "You are not on that channel"],
+            )
+            .await;
+            return Ok(());
+        }
+        let (tx, rx) = oneshot::channel();
+        let sent = self
+            .bridge
+            .send(BridgeRequest::Delete {
+                persona: self.persona_of(id).await,
+                channel: self.channel_display(target),
+                target: msgid.to_string(),
+                reply: tx,
+            })
+            .await;
+        if sent.is_err() {
+            self.raw_notice(
+                id,
+                "river",
+                "The River bridge is not running; nothing deleted.",
+            )
+            .await;
+            return Ok(());
+        }
+        match rx.await {
+            Ok(SendOutcome::Sent { .. }) => {}
+            Ok(SendOutcome::Refused { reason }) => {
+                self.command_failed(id, "DELETE", "DELETE_FORBIDDEN", &[target, msgid], &reason)
+                    .await;
+            }
+            Err(_) => {
+                self.write_refused(id, "deletion", "no answer from the bridge")
+                    .await
+            }
+        }
+        Ok(())
+    }
+
+    /// `TAGMSG` carrying `+draft/react` or `+draft/unreact` and the
+    /// `+draft/reply` naming the message: how IRCv3 carries a reaction.
+    async fn handle_tagmsg(&self, id: ConnId, msg: &Message) -> Result<()> {
+        let Some(target) = msg.param(0) else {
+            return Ok(());
+        };
+        if !target.starts_with('#') {
+            return Ok(());
+        }
+        let Some(target_msgid) = first_tag(msg, protocol::REPLY_TAGS) else {
+            // A tag message with nothing to attach to carries no meaning here.
+            return Ok(());
+        };
+        let (emoji, remove) = match (
+            first_tag(msg, protocol::REACT_TAGS),
+            first_tag(msg, protocol::UNREACT_TAGS),
+        ) {
+            // The spec forbids both on one message; a removal is the safer
+            // reading, since it cannot add something the user never sent.
+            (_, Some(emoji)) => (emoji, true),
+            (Some(emoji), None) => (emoji, false),
+            (None, None) => return Ok(()),
+        };
+        if emoji.trim().is_empty() {
+            return Ok(());
+        }
+        let lower = protocol::irc_lower(target);
+        if !self.in_channel(id, &lower).await {
+            self.numeric_to(
+                id,
+                numeric::ERR_CANNOTSENDTOCHAN,
+                &[target, "You are not on that channel"],
+            )
+            .await;
+            return Ok(());
+        }
+        let (tx, rx) = oneshot::channel();
+        let sent = self
+            .bridge
+            .send(BridgeRequest::React {
+                persona: self.persona_of(id).await,
+                channel: self.channel_display(target),
+                target: target_msgid.to_string(),
+                emoji: emoji.to_string(),
+                remove,
+                reply: tx,
+            })
+            .await;
+        if sent.is_err() {
+            self.raw_notice(
+                id,
+                "river",
+                "The River bridge is not running; reaction not sent.",
+            )
+            .await;
+            return Ok(());
+        }
+        match rx.await {
+            Ok(SendOutcome::Sent { .. }) => {}
+            Ok(SendOutcome::Refused { reason }) => {
+                self.write_refused(id, "reaction", &reason).await;
+            }
+            Err(_) => {
+                self.write_refused(id, "reaction", "no answer from the bridge")
+                    .await
+            }
+        }
+        Ok(())
+    }
+
     async fn has_cap(&self, id: ConnId, cap: &str) -> bool {
         let reg = self.reg.lock().await;
         reg.clients
             .get(&id)
             .map(|c| c.has_cap(cap))
             .unwrap_or(false)
+    }
+
+    /// `REDACT <target> <msgid> [reason]`: delete a message.
+    ///
+    /// River's delete carries no reason of its own, so a reason a client sends
+    /// is accepted and dropped rather than refused.
+    async fn handle_redact(&self, id: ConnId, msg: &Message) -> Result<()> {
+        let Some(target) = msg.param(0) else {
+            self.numeric_to(
+                id,
+                numeric::ERR_NORECIPIENT,
+                &["No recipient given (REDACT)"],
+            )
+            .await;
+            return Ok(());
+        };
+        let Some(msgid) = msg.param(1) else {
+            self.command_failed(
+                id,
+                "DELETE",
+                "INVALID_DELETE",
+                &[target],
+                "REDACT needs the message id to delete",
+            )
+            .await;
+            return Ok(());
+        };
+        if !target.starts_with('#') {
+            return Ok(());
+        }
+        self.redact_message(id, target, msgid).await
     }
 
     /// The `river` bot's commands, in the control channel or by private

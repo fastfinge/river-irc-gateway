@@ -70,6 +70,20 @@ pub struct ServerConfig {
     /// two personas are in the same room (so a message is never printed twice).
     #[serde(default = "default_dedupe")]
     pub recent_message_ids: usize,
+    /// Also send the human-readable `NOTICE` line for a reaction change, an
+    /// edit or a deletion, next to the IRCv3 form.
+    ///
+    /// The IRCv3 form is invisible to a client that does not render it: a
+    /// `+draft/react` `TAGMSG` shows nothing at all, and a client that did not
+    /// negotiate `message-tags` never even receives the tags. So by default
+    /// every client keeps seeing the old one-line notice.
+    ///
+    /// Set it to false for a pure IRCv3 line: clients that render the tags stop
+    /// seeing the duplicated notice. Clients that did not negotiate
+    /// `message-tags` (or `draft/message-redaction` for a deletion) still get
+    /// the notice, because it is the only form they can understand.
+    #[serde(default = "default_true")]
+    pub ircv3_fallback_notices: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -131,6 +145,16 @@ pub struct RiverConfig {
     /// never stop the gateway: it keeps relaying whatever still works.
     #[serde(default = "default_true")]
     pub canary_on_startup: bool,
+
+    /// Drop River's own "joined the room" message.
+    ///
+    /// River posts one into the room whenever a member joins, so every join
+    /// arrives twice on IRC: as the `JOIN` the gateway synthesises from the
+    /// room's membership, and as this message. The membership event is the
+    /// accurate one, so the message is noise. Only that exact text is dropped:
+    /// a member who types it themselves is a member who typed it.
+    #[serde(default = "default_true")]
+    pub suppress_join_messages: bool,
 
     /// How many recent messages a restarted stream replays, so the seconds
     /// between the old stream and the new one are not a hole. The bridge
@@ -279,6 +303,7 @@ impl Default for ServerConfig {
             ping_timeout_secs: default_ping_timeout(),
             line_split_bytes: default_split_bytes(),
             recent_message_ids: default_dedupe(),
+            ircv3_fallback_notices: default_true(),
         }
     }
 }
@@ -298,6 +323,7 @@ impl Default for RiverConfig {
             stream_max_age_secs: default_stream_max_age(),
             canary_secs: default_canary_secs(),
             canary_on_startup: default_true(),
+            suppress_join_messages: default_true(),
             stream_initial_messages: default_stream_initial_messages(),
             node_probe_interval_secs: default_node_probe_interval(),
         }

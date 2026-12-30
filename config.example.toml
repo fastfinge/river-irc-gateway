@@ -20,6 +20,15 @@ network = "River"
 # Turn this off only for a read-only, anonymous view of your rooms.
 require_auth = true
 
+# Also send the readable NOTICE next to the IRCv3 form of a reaction, an edit or
+# a deletion. The IRCv3 forms are invisible to a client that does not render them
+# (a +draft/react TAGMSG shows nothing at all), and a client that did not
+# negotiate message-tags does not even receive the tags, so by default every
+# client keeps getting the notice it always did. Turn this off for a pure IRCv3
+# line: clients that render the tags stop seeing the duplicate notice, and
+# clients that cannot still get it, because it is the only form they understand.
+ircv3_fallback_notices = true
+
 # The channel the built-in `river` help bot and gateway notices use.
 control_channel = "#river"
 
@@ -66,6 +75,12 @@ roster_refresh_secs = 300
 # whereas polling keeps working. Off by default.
 subscribe = false
 poll_interval_ms = 1000
+
+# Drop River's own "joined the room" announcement (that exact text, nothing
+# else). River posts one into a room whenever a member joins, so the join would
+# otherwise appear twice over IRC: once as the JOIN the gateway synthesises from
+# the room's membership, and once as this message.
+suppress_join_messages = true
 
 # --- Keeping the streams alive ---------------------------------------------
 # Restarting the Freenet node does not kill a running `riverctl message

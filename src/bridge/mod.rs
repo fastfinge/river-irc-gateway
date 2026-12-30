@@ -17,7 +17,7 @@
 //!   The stream supervisor restarts it; nothing here needs to care beyond
 //!   reporting it.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -151,6 +151,33 @@ pub enum BridgeRequest {
         channel: String,
         nick: String,
         text: String,
+        /// The River message id this answers, from the `+draft/reply` (or
+        /// `+reply`) tag on the client's `PRIVMSG`.
+        reply_to: Option<String>,
+        reply: oneshot::Sender<SendOutcome>,
+    },
+    /// Add (`remove: false`) or remove one of the persona's own reactions.
+    React {
+        persona: Option<String>,
+        channel: String,
+        target: String,
+        emoji: String,
+        remove: bool,
+        reply: oneshot::Sender<SendOutcome>,
+    },
+    /// Replace the text of a message this persona sent.
+    Edit {
+        persona: Option<String>,
+        channel: String,
+        target: String,
+        text: String,
+        reply: oneshot::Sender<SendOutcome>,
+    },
+    /// Delete a message this persona sent.
+    Delete {
+        persona: Option<String>,
+        channel: String,
+        target: String,
         reply: oneshot::Sender<SendOutcome>,
     },
 }
@@ -251,6 +278,117 @@ pub struct PersonaIdentity {
     pub nickname: Option<String>,
 }
 
+/// How many messages' reaction sets are remembered. River's reaction event
+/// carries the message's *whole* reaction set, not the change, so the change
+/// has to be worked out by comparing with the last state we saw. Bounded,
+/// because a busy room would otherwise grow it forever.
+const REACTION_MEMORY: usize = 2000;
+
+/// The last reaction set seen for each message, per room.
+#[derive(Default)]
+struct ReactionState {
+    states: HashMap<(String, String), BTreeMap<String, BTreeSet<String>>>,
+    order: VecDeque<(String, String)>,
+    capacity: usize,
+}
+
+impl ReactionState {
+    fn new(capacity: usize) -> Self {
+        Self {
+            states: HashMap::new(),
+            order: VecDeque::new(),
+            capacity,
+        }
+    }
+
+    /// Record `current` for a message and return the set it replaces (`None`
+    /// the first time we see that message).
+    fn observe(
+        &mut self,
+        room: &str,
+        message_id: &str,
+        current: BTreeMap<String, BTreeSet<String>>,
+    ) -> Option<BTreeMap<String, BTreeSet<String>>> {
+        let key = (room.to_string(), message_id.to_string());
+        let previous = self.states.insert(key.clone(), current);
+        if previous.is_none() {
+            self.order.push_back(key);
+            while self.order.len() > self.capacity {
+                if let Some(old) = self.order.pop_front() {
+                    self.states.remove(&old);
+                }
+            }
+        }
+        previous
+    }
+}
+
+/// Read a reaction event's `reactors` into emoji -> reacting member ids. `None`
+/// when the event carries no per-member detail, which is the case a bridge
+/// cannot attribute to anyone and must report as a plain line instead.
+fn reaction_reactors(fields: &events::MessageFields) -> Option<BTreeMap<String, BTreeSet<String>>> {
+    let value = fields.reactors.as_ref()?;
+    let map = value.as_object()?;
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (emoji, members) in map {
+        let ids: BTreeSet<String> = match members {
+            serde_json::Value::Array(rows) => rows
+                .iter()
+                .filter_map(|row| row.as_str().map(|s| s.to_string()))
+                .collect(),
+            // A single id rather than a list: tolerate it, some builds have.
+            serde_json::Value::String(one) => BTreeSet::from([one.clone()]),
+            _ => continue,
+        };
+        out.insert(emoji.clone(), ids);
+    }
+    Some(out)
+}
+
+/// What changed between two views of one message's reactions: which member
+/// added which reaction, and which took one away.
+///
+/// Deterministic order (emoji, then member id, removals before additions) so a
+/// test can assert on it and two runs of the same event agree.
+pub fn reaction_deltas(
+    previous: &BTreeMap<String, BTreeSet<String>>,
+    current: &BTreeMap<String, BTreeSet<String>>,
+) -> Vec<(String, String, bool)> {
+    let mut removals: Vec<(String, String, bool)> = Vec::new();
+    let mut additions: Vec<(String, String, bool)> = Vec::new();
+    let emojis: BTreeSet<&String> = previous.keys().chain(current.keys()).collect();
+    for emoji in emojis {
+        let empty = BTreeSet::new();
+        let before = previous.get(emoji).unwrap_or(&empty);
+        let after = current.get(emoji).unwrap_or(&empty);
+        for member in before.difference(after) {
+            removals.push((emoji.clone(), member.clone(), true));
+        }
+        for member in after.difference(before) {
+            additions.push((emoji.clone(), member.clone(), false));
+        }
+    }
+    removals.append(&mut additions);
+    removals
+}
+
+/// River announces every join by posting a message into the room, so a join
+/// would otherwise appear on IRC twice: as the `JOIN` the gateway synthesises
+/// from the room's membership, and as this message. Only this exact text is
+/// treated as River's own announcement — anything else a member typed is a
+/// member who typed it.
+fn is_river_join_notice(content: &str) -> bool {
+    content.trim().eq_ignore_ascii_case("joined the room")
+}
+
+/// A write into a room, resolved: see [`Bridge::mutation_context`].
+struct MutationCtx {
+    room: String,
+    config_dir: PathBuf,
+    persona: String,
+    mode: PersonaMode,
+}
+
 pub struct Bridge {
     cfg: Arc<Config>,
     ctl: RiverCtl,
@@ -267,6 +405,8 @@ pub struct Bridge {
     status: Mutex<Vec<String>>,
     /// `riverctl --version`, read once: it cannot change while we run.
     version: RwLock<String>,
+    /// The last reaction set seen for each message (see [`ReactionState`]).
+    reactions: Mutex<ReactionState>,
 }
 
 /// What the bridge needs to hand back when it is constructed.
@@ -298,6 +438,7 @@ impl Bridge {
             stream_tx,
             status: Mutex::new(Vec::new()),
             version: RwLock::new("unknown".to_string()),
+            reactions: Mutex::new(ReactionState::new(REACTION_MEMORY)),
         });
         BridgeParts {
             bridge,
@@ -793,9 +934,44 @@ impl Bridge {
                     channel,
                     nick,
                     text,
+                    reply_to,
                     reply,
                 } => {
-                    let outcome = self.send(&persona, conn, &channel, &nick, &text).await;
+                    let outcome = self
+                        .send_like(&persona, conn, &channel, &nick, &text, reply_to.as_deref())
+                        .await;
+                    let _ = reply.send(outcome);
+                }
+                BridgeRequest::React {
+                    persona,
+                    channel,
+                    target,
+                    emoji,
+                    remove,
+                    reply,
+                } => {
+                    let outcome = self
+                        .react(&persona, &channel, &target, &emoji, remove)
+                        .await;
+                    let _ = reply.send(outcome);
+                }
+                BridgeRequest::Edit {
+                    persona,
+                    channel,
+                    target,
+                    text,
+                    reply,
+                } => {
+                    let outcome = self.edit(&persona, &channel, &target, &text).await;
+                    let _ = reply.send(outcome);
+                }
+                BridgeRequest::Delete {
+                    persona,
+                    channel,
+                    target,
+                    reply,
+                } => {
+                    let outcome = self.delete(&persona, &channel, &target).await;
                     let _ = reply.send(outcome);
                 }
             }
@@ -829,80 +1005,120 @@ impl Bridge {
         }
     }
 
-    async fn send(
+    /// Everything a write into a room needs: which room the channel is, whose
+    /// River identity to write as, and the per-persona lock that serialises
+    /// riverctl's load/modify/save cycle on a shared config dir.
+    ///
+    /// `Err` is the refusal to hand straight back to the client, so the checks
+    /// live in one place instead of once per command.
+    async fn mutation_context(
         &self,
         persona: &Option<String>,
-        conn: u64,
         channel: &str,
-        nick: &str,
-        text: &str,
-    ) -> SendOutcome {
+    ) -> Result<(MutationCtx, tokio::sync::OwnedMutexGuard<()>), SendOutcome> {
         let lower = irc_lower(channel);
         let (room, allow_send, display) = {
             let catalog = self.catalog.read().unwrap_or_else(|e| e.into_inner());
             match catalog.channel(&lower) {
                 Some(entry) => (entry.room.clone(), true, entry.channel.clone()),
                 None => {
-                    return SendOutcome::Refused {
+                    return Err(SendOutcome::Refused {
                         reason: format!("No such channel: {channel}"),
-                    }
+                    })
                 }
             }
         };
         let Some(persona) = persona.clone() else {
-            return SendOutcome::Refused {
+            return Err(SendOutcome::Refused {
                 reason: "This connection is read-only. Authenticate with a session token to send."
                     .to_string(),
-            };
+            });
         };
 
-        // Per-persona serialization: two clients of one persona must not race
-        // riverctl's load/modify/save cycle on the shared config dir.
-        let (config_dir, send_enabled, mode, persona_nick) = {
+        let (config_dir, send_enabled, mode) = {
             let personas = self.personas.lock().await;
             match personas.get(&persona) {
                 Some(runtime) => {
                     let room_cfg = runtime.rooms.iter().find(|(r, _)| r.room == room);
                     let dir = runtime.config_dir(&self.cfg);
                     match room_cfg {
-                        Some((cfg, _)) => (dir, cfg.send, runtime.mode, runtime.nick.clone()),
-                        None => (dir, false, runtime.mode, runtime.nick.clone()),
+                        Some((cfg, _)) => (dir, cfg.send, runtime.mode),
+                        None => (dir, false, runtime.mode),
                     }
                 }
                 None => {
-                    return SendOutcome::Refused {
+                    return Err(SendOutcome::Refused {
                         reason: format!("Persona `{persona}` is not configured"),
-                    }
+                    })
                 }
             }
         };
         if !allow_send || !send_enabled {
-            return SendOutcome::Refused {
+            return Err(SendOutcome::Refused {
                 reason: format!("{display} is read-only in this configuration"),
-            };
+            });
         }
 
         let lock = {
             let personas = self.personas.lock().await;
             personas.get(&persona).map(|p| p.send_lock.clone())
         };
-        let _guard = match lock {
+        let guard = match lock {
             Some(l) => l.lock_owned().await,
             None => {
-                return SendOutcome::Refused {
+                return Err(SendOutcome::Refused {
                     reason: "Persona vanished".to_string(),
-                }
+                })
             }
+        };
+
+        Ok((
+            MutationCtx {
+                room,
+                config_dir,
+                persona,
+                mode,
+            },
+            guard,
+        ))
+    }
+
+    /// Send a message, optionally as a River reply to `reply_to`.
+    async fn send_like(
+        &self,
+        persona: &Option<String>,
+        conn: u64,
+        channel: &str,
+        nick: &str,
+        text: &str,
+        reply_to: Option<&str>,
+    ) -> SendOutcome {
+        let (ctx, _guard) = match self.mutation_context(persona, channel).await {
+            Ok(pair) => pair,
+            Err(outcome) => return outcome,
         };
 
         // In relay mode the persona speaks for several IRC nicks, so the nick
         // goes into the text; the room's other members need to know who spoke.
-        let body = match mode {
+        let body = match ctx.mode {
             PersonaMode::Puppet => text.to_string(),
             PersonaMode::Relay => format!("<{nick}> {text}"),
         };
 
-        match self.ctl.send_message(&config_dir, &room, &body).await {
+        let result = match reply_to {
+            Some(target) => {
+                self.ctl
+                    .reply_message(&ctx.config_dir, &ctx.room, target, &body)
+                    .await
+            }
+            None => {
+                self.ctl
+                    .send_message(&ctx.config_dir, &ctx.room, &body)
+                    .await
+            }
+        };
+
+        match result {
             Ok(message_id) => {
                 if let Some(id) = &message_id {
                     // The echo that this send triggers goes to *every* session
@@ -912,23 +1128,95 @@ impl Bridge {
                     let sessions: Vec<u64> = {
                         let personas = self.personas.lock().await;
                         personas
-                            .get(&persona)
+                            .get(&ctx.persona)
                             .map(|p| p.sessions.iter().copied().collect())
                             .unwrap_or_default()
                     };
                     let mut dedupe = self.dedupe.lock().await;
-                    dedupe.note_own(&room, id, conn);
+                    dedupe.note_own(&ctx.room, id, conn);
                     for session in sessions {
-                        dedupe.note_own(&room, id, session);
+                        dedupe.note_own(&ctx.room, id, session);
                     }
                 } else {
                     tracing::debug!("riverctl send returned no message id; the echo may repeat");
                 }
-                let _ = persona_nick;
                 SendOutcome::Sent { message_id }
             }
             Err(e) => SendOutcome::Refused {
                 reason: format!("River refused the message: {e}"),
+            },
+        }
+    }
+
+    /// Add or remove one of this persona's own reactions to a message.
+    async fn react(
+        &self,
+        persona: &Option<String>,
+        channel: &str,
+        target: &str,
+        emoji: &str,
+        remove: bool,
+    ) -> SendOutcome {
+        let (ctx, _guard) = match self.mutation_context(persona, channel).await {
+            Ok(pair) => pair,
+            Err(outcome) => return outcome,
+        };
+        let result = if remove {
+            self.ctl
+                .unreact(&ctx.config_dir, &ctx.room, target, emoji)
+                .await
+        } else {
+            self.ctl
+                .react(&ctx.config_dir, &ctx.room, target, emoji)
+                .await
+        };
+        match result {
+            Ok(()) => SendOutcome::Sent { message_id: None },
+            Err(e) => SendOutcome::Refused {
+                reason: format!("River refused the reaction: {e}"),
+            },
+        }
+    }
+
+    /// Replace the text of a message this persona sent. River refuses edits to
+    /// anyone else's, and says so; that refusal is what the client is told.
+    async fn edit(
+        &self,
+        persona: &Option<String>,
+        channel: &str,
+        target: &str,
+        text: &str,
+    ) -> SendOutcome {
+        let (ctx, _guard) = match self.mutation_context(persona, channel).await {
+            Ok(pair) => pair,
+            Err(outcome) => return outcome,
+        };
+        match self
+            .ctl
+            .edit_message(&ctx.config_dir, &ctx.room, target, text)
+            .await
+        {
+            Ok(()) => SendOutcome::Sent { message_id: None },
+            Err(e) => SendOutcome::Refused {
+                reason: format!("River refused the edit: {e}"),
+            },
+        }
+    }
+
+    /// Delete a message this persona sent.
+    async fn delete(&self, persona: &Option<String>, channel: &str, target: &str) -> SendOutcome {
+        let (ctx, _guard) = match self.mutation_context(persona, channel).await {
+            Ok(pair) => pair,
+            Err(outcome) => return outcome,
+        };
+        match self
+            .ctl
+            .delete_message(&ctx.config_dir, &ctx.room, target)
+            .await
+        {
+            Ok(()) => SendOutcome::Sent { message_id: None },
+            Err(e) => SendOutcome::Refused {
+                reason: format!("River refused the deletion: {e}"),
             },
         }
     }
@@ -1066,6 +1354,29 @@ impl Bridge {
                     }
                 }
                 let author_key = fields.author_verifying_key.clone();
+                // River posts a message into the room whenever someone joins,
+                // and the gateway already turns the membership change into a
+                // JOIN: relaying the message as well says it twice.
+                if self.cfg.river.suppress_join_messages
+                    && is_river_join_notice(fields.content.as_deref().unwrap_or(""))
+                {
+                    tracing::debug!(
+                        room,
+                        id,
+                        "dropping River's own join announcement (the membership event is the JOIN)"
+                    );
+                    return Ok(());
+                }
+                // A message can arrive carrying its reactions (the replay after
+                // a stream restart does). Record that as this message's
+                // baseline, so the next reaction event is diffed against what
+                // the client was already shown instead of re-announcing
+                // reactions it has seen.
+                if !id.is_empty() {
+                    if let Some(current) = reaction_reactors(&fields) {
+                        self.reactions.lock().await.observe(room, &id, current);
+                    }
+                }
                 let spec = self.spec_for(
                     &channel,
                     author_key.as_deref(),
@@ -1101,42 +1412,74 @@ impl Bridge {
             }
             RiverEvent::Edit(fields) => {
                 let id = fields.message_id.clone().unwrap_or_default();
-                let who = self.nick_for(
+                let spec = self.spec_for(
                     &channel,
                     fields.author_verifying_key.as_deref(),
                     fields.author.as_deref(),
                     fields.nickname.as_deref(),
                 );
-                let text = format!(
-                    "{who} edited message {}: {}",
-                    short_id(&id),
-                    fields.content.clone().unwrap_or_default()
-                );
-                self.irc
-                    .send(BridgeCommand::RiverEvent {
-                        channel,
-                        from: None,
-                        text,
-                    })
-                    .await;
+                let content = fields.content.clone().unwrap_or_default();
+                let notice = format!("{} edited message {}: {content}", spec.nick, short_id(&id));
+                if id.is_empty() {
+                    // Nothing to attach the replacement to, so the readable
+                    // line is all a client can get.
+                    self.irc
+                        .send(BridgeCommand::RiverEvent {
+                            channel,
+                            from: None,
+                            text: notice,
+                        })
+                        .await;
+                } else {
+                    self.irc
+                        .send(BridgeCommand::RiverEdit {
+                            channel,
+                            from: spec,
+                            target: id,
+                            text: content,
+                            time: fields
+                                .timestamp
+                                .as_ref()
+                                .and_then(events::timestamp_display),
+                            notice: Some(notice),
+                        })
+                        .await;
+                }
             }
             RiverEvent::Delete(fields) => {
                 let id = fields.message_id.clone().unwrap_or_default();
-                let who = self.nick_for(
+                let spec = self.spec_for(
                     &channel,
                     fields.author_verifying_key.as_deref(),
                     fields.author.as_deref(),
                     fields.nickname.as_deref(),
                 );
-                self.irc
-                    .send(BridgeCommand::RiverEvent {
-                        channel,
-                        from: None,
-                        text: format!("{who} deleted message {}", short_id(&id)),
-                    })
-                    .await;
+                let notice = format!("{} deleted message {}", spec.nick, short_id(&id));
+                if id.is_empty() {
+                    self.irc
+                        .send(BridgeCommand::RiverEvent {
+                            channel,
+                            from: None,
+                            text: notice,
+                        })
+                        .await;
+                } else {
+                    self.irc
+                        .send(BridgeCommand::RiverRedact {
+                            channel,
+                            from: spec,
+                            target: id,
+                            reason: "deleted in River".to_string(),
+                            notice: Some(notice),
+                        })
+                        .await;
+                }
             }
             RiverEvent::Reaction(fields) => {
+                let id = fields.message_id.clone().unwrap_or_default();
+                // On a reaction event, `author` names whoever wrote the message
+                // being reacted to, not whoever reacted: riverctl is explicit
+                // about this, so the reacting member comes from `reactors`.
                 let who = self.nick_for(
                     &channel,
                     fields.author_verifying_key.as_deref(),
@@ -1148,16 +1491,59 @@ impl Bridge {
                     .as_ref()
                     .and_then(events::render_reactions)
                     .unwrap_or_else(|| "no reactions".to_string());
-                self.irc
-                    .send(BridgeCommand::RiverEvent {
-                        channel,
-                        from: None,
-                        text: format!(
-                            "Reactions on {who}'s message ({}): {rendered}",
-                            short_id(fields.message_id.as_deref().unwrap_or(""))
-                        ),
-                    })
-                    .await;
+                let notice = format!(
+                    "Reactions on {who}'s message ({}): {rendered}",
+                    short_id(&id)
+                );
+
+                // River sends the message's whole reaction set, so the change is
+                // what it differs from by. No baseline (the first reaction seen
+                // for a message) counts as "nothing was there", so a reaction to
+                // a message this gateway never watched is still reported.
+                let deltas = match (reaction_reactors(&fields), id.is_empty()) {
+                    (Some(current), false) => {
+                        let empty = BTreeMap::new();
+                        let previous =
+                            self.reactions
+                                .lock()
+                                .await
+                                .observe(room, &id, current.clone());
+                        let previous = previous.as_ref().unwrap_or(&empty);
+                        reaction_deltas(previous, &current)
+                    }
+                    _ => Vec::new(),
+                };
+
+                if deltas.is_empty() {
+                    // Nothing attributable (no per-member detail, or nothing
+                    // changed), so the readable summary is all there is.
+                    self.irc
+                        .send(BridgeCommand::RiverEvent {
+                            channel,
+                            from: None,
+                            text: notice,
+                        })
+                        .await;
+                } else {
+                    let mut first = true;
+                    for (emoji, member, remove) in deltas {
+                        let spec = self.spec_for(&channel, None, Some(&member), None);
+                        self.irc
+                            .send(BridgeCommand::RiverReaction {
+                                channel: channel.clone(),
+                                from: spec,
+                                target: id.clone(),
+                                emoji,
+                                remove,
+                                // One summary line per event, so a client that
+                                // cannot render the tag still sees the change
+                                // once rather than once per reactor.
+                                notice: first.then(|| notice.clone()),
+                            })
+                            .await;
+                        first = false;
+                    }
+                }
             }
             RiverEvent::MemberAdded(fields) => {
                 let key = fields.member_verifying_key.clone().unwrap_or_default();
@@ -1501,5 +1887,104 @@ mod tests {
         assert!(!catalog.visible_to("#river-a-1234", Some("mom")));
         assert!(!catalog.visible_to("#river-a-1234", None));
         assert!(!catalog.visible_to("#nope", Some("sam")));
+    }
+
+    #[test]
+    fn river_join_announcements_are_not_replayed_as_messages() {
+        assert!(is_river_join_notice("joined the room"));
+        assert!(is_river_join_notice("  Joined The Room  "));
+        // A member talking about joining is a member talking.
+        assert!(!is_river_join_notice("I joined the room"));
+        assert!(!is_river_join_notice("joined the room, and here is why"));
+        assert!(!is_river_join_notice(""));
+        assert!(!is_river_join_notice("hello"));
+    }
+
+    fn with_reactors(rows: serde_json::Value) -> events::MessageFields {
+        events::MessageFields {
+            reactors: Some(rows),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reaction_reactors_reads_member_ids_per_emoji() {
+        let fields = with_reactors(serde_json::json!({"👍": ["id1", "id2"]}));
+        let map = reaction_reactors(&fields).expect("per-member detail");
+        assert_eq!(
+            map.get("👍").cloned().unwrap(),
+            BTreeSet::from(["id1".to_string(), "id2".to_string()])
+        );
+
+        // A single id where a list is expected: tolerated, not dropped.
+        let fields = with_reactors(serde_json::json!({"👍": "id1"}));
+        assert_eq!(
+            reaction_reactors(&fields)
+                .unwrap()
+                .get("👍")
+                .cloned()
+                .unwrap(),
+            BTreeSet::from(["id1".to_string()])
+        );
+
+        // Nothing per-member, and no field at all: both mean "cannot attribute".
+        let fields = with_reactors(serde_json::json!({"👍": 3}));
+        assert!(reaction_reactors(&fields).unwrap().is_empty());
+        assert!(reaction_reactors(&events::MessageFields::default()).is_none());
+    }
+
+    #[test]
+    fn reaction_deltas_put_removals_before_additions() {
+        let set =
+            |ids: &[&str]| -> BTreeSet<String> { ids.iter().map(|s| s.to_string()).collect() };
+        let previous = BTreeMap::from([("👍".to_string(), set(&["a", "b"]))]);
+        let current = BTreeMap::from([("👍".to_string(), set(&["b", "c"]))]);
+        assert_eq!(
+            reaction_deltas(&previous, &current),
+            vec![
+                ("👍".to_string(), "a".to_string(), true),
+                ("👍".to_string(), "c".to_string(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn first_sight_of_a_message_has_no_deltas_to_report() {
+        let empty = BTreeMap::new();
+        let current = BTreeMap::from([("🎉".to_string(), BTreeSet::from(["a".to_string()]))]);
+        // A message the gateway never saw a reaction for: the caller treats the
+        // missing baseline as "nothing was there", so the one reaction shows up.
+        assert_eq!(
+            reaction_deltas(&empty, &current),
+            vec![("🎉".to_string(), "a".to_string(), false)]
+        );
+    }
+
+    #[test]
+    fn reaction_state_remembers_per_message_and_forgets_the_oldest() {
+        let mut state = ReactionState::new(2);
+        let one = BTreeMap::from([("👍".to_string(), BTreeSet::from(["a".to_string()]))]);
+        let two = BTreeMap::from([(
+            "👍".to_string(),
+            BTreeSet::from(["a".to_string(), "b".to_string()]),
+        )]);
+        assert!(
+            state.observe("ROOM", "m1", one.clone()).is_none(),
+            "the first sight of a message has no baseline"
+        );
+        assert_eq!(
+            state.observe("ROOM", "m1", two).unwrap(),
+            one,
+            "the second sighting gets the first as its baseline"
+        );
+        assert!(state.observe("ROOM", "m2", one.clone()).is_none());
+        assert!(
+            state.observe("ROOM", "m3", one.clone()).is_none(),
+            "a third message pushes the oldest out of the ring"
+        );
+        assert!(
+            state.observe("ROOM", "m1", one).is_none(),
+            "the evicted message has lost its baseline"
+        );
     }
 }

@@ -24,10 +24,76 @@ Tested against `riverctl` 0.2.38 and a Freenet v1.0.0 node.
   distinguishable.
 * A River **message** is a `PRIVMSG`, with IRCv3 `time` and `msgid` tags, split
   into `[1/2]`-style chunks if it is longer than an IRC line.
-* **Edits, deletes, reactions, bans, joins, nick changes** are notices in the
-  channel, from the member who did it.
+* A River **reply** is a `PRIVMSG` carrying the `+draft/reply` its message was
+  written against, under both names that tag has had: `+draft/reply` (what the
+  clients in the wild implement) and `+reply` (the ratified one). Clients ignore
+  a tag they do not know, so both go out.
+* A River **edit** is a `PRIVMSG` carrying `+draft/edit=<msgid>`, the body being
+  the replacement text.
+* A River **delete** is `REDACT <channel> <msgid> <reason>`, which is what the
+  `draft/message-redaction` capability is for.
+* A River **reaction** is a `TAGMSG` carrying `+draft/react` (or
+  `+draft/unreact`) and the `+draft/reply` naming the message it acts on.
+* River's own "joined the room" announcement is dropped: the join is already
+  there as the `JOIN` the gateway synthesises from the room's membership. Only
+  that exact text is dropped — a member who types it is a member who typed it.
+* **Bans, nickname changes and room changes** are notices in the channel, from
+  the member who did it.
 * The gateway itself lives in a control channel (`#river` by default) as a
   `river` bot: `HELP`, `ROOMS`, `WHOAMI`, `STATUS`, `LIST`.
+
+Each of the IRCv3 forms is only legal for a client that negotiated the
+capability, and is invisible to one that did not, so the readable notice still
+goes out by default next to it — see [IRCv3](#ircv3) for what each client gets
+and the setting that turns the duplicate off.
+
+## IRCv3
+
+The gateway speaks IRCv3, and every tag-based feature is opt-in per client, so a
+client that negotiates nothing behaves exactly as it always has.
+
+Advertised capabilities (`CAP LS 302`): `cap-notify`, `echo-message`,
+`message-tags`, `server-time`, `batch`, `labeled-response`, `standard-replies`,
+`draft/message-redaction`, `sasl=PLAIN`.
+
+What the gateway does with them:
+
+* `message-tags` — the `time`, `msgid`, `+draft/reply`, `+reply` and
+  `+draft/edit` tags on the lines above. A client that did not negotiate it gets
+  the same lines with no tags at all.
+* `echo-message` — the sender gets its own `PRIVMSG` back, tagged with the River
+  `msgid` that was assigned and with the reply tag it sent. Without it the client
+  shows its own line locally, which is what a plain client expects.
+* `draft/message-redaction` — `REDACT` for a deletion. The spec says a `REDACT`
+  must not be forwarded to a client that did not ask for this capability, so
+  those clients get the notice instead.
+* `standard-replies` — a refused command is a `FAIL` (`FAIL EDIT
+  INVALID_EDIT`, `FAIL DELETE INVALID_DELETE`). Without it the same thing
+  arrives as a notice from the `river` bot.
+* `server-time` — the `time` tag, in UTC.
+
+Sending, from the client's side:
+
+* A **reply** is `@+draft/reply=<msgid> PRIVMSG <channel> :text`, or the same
+  with `+reply`. Either tag is read; a message with neither is a plain message.
+* A **reaction** is `@+draft/react=👍;+draft/reply=<msgid> TAGMSG <channel>`, and
+  removing one is the same with `+draft/unreact`. `+react` and `+unreact` are
+  read as well, for clients written against the older proposal. A `TAGMSG`
+  carrying both removes, since that cannot add something the user never sent.
+* An **edit** is `@+draft/edit=<msgid> PRIVMSG <channel> :replacement`, and a
+  **deletion** is `REDACT <channel> <msgid>` (a reason may follow; River has
+  nowhere to keep one, so it is accepted and dropped).
+* River decides whether a write is allowed: it only lets the author edit or
+  delete a message, and only lets a member react once per emoji. `riverctl`
+  reports success for a write the room contract may refuse, so the gateway can
+  report its own refusals (bad input, a channel the client is not in, a bridge
+  that is not running) but cannot promise the room agreed.
+
+`ircv3_fallback_notices` (default `true`) also sends the readable notice to the
+clients that did get the IRCv3 form. Turn it off for a pure IRCv3 line: clients
+that render the tags then see an edit as an edit, a deletion as a deletion and a
+reaction as a reaction, with no duplicate line — while clients that cannot render
+the tags still get the notice, because it is the only form they understand.
 
 ## Requirements
 
@@ -158,6 +224,10 @@ The settings most people change:
 * `river.riverctl` and `river.node_url` — where the binary and the Freenet node
   live, when they are not on `PATH` and on `127.0.0.1:7509`.
 * `river.data_dir` — where the keys and tokens live.
+* `server.ircv3_fallback_notices` and `river.suppress_join_messages` — the two
+  toggles for what clients see rather than what River stores, described in
+  [IRCv3](#ircv3) and [How River maps onto IRC](#how-river-maps-onto-irc). Both
+  default to on.
 
 Streams are kept alive by the gateway itself, because a Freenet node restart
 does not kill them: the connection dies while the process keeps running and
@@ -259,6 +329,15 @@ deliberate, not to avoid it.
   recycled), not the room's history. (River's own history is in River.)
 * River's typing indicators and read receipts have no IRC equivalent and are
   dropped.
+* The gateway can report its own refusals, not River's. `riverctl` prints success
+  for a write the room contract may then refuse (an edit of a message that is not
+  yours, a second reaction with the same emoji, an edit of a message id that no
+  longer exists), so an IRC client sees no error while the room stays unchanged.
+  Checking means looking at River, not at IRC.
+* A reaction, edit or deletion names a `msgid` that dates from before this
+  gateway relayed the message (history it never streamed) is still sent on: a
+  client with no such message ignores the tag, which is the correct behaviour and
+  looks like nothing happened.
 * The gateway is one process per Freenet node, serving every persona from that
   node's client API. There is no federation between gateways.
 * `riverctl` is a moving target. The gateway asks for the JSON output mode and
