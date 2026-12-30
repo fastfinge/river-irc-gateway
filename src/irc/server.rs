@@ -481,6 +481,7 @@ impl Server {
         peer: std::net::SocketAddr,
     ) -> Result<()> {
         stream.set_nodelay(true).ok();
+        tracing::debug!(conn = %peer, "connection accepted");
         let id = {
             let mut reg = self.reg.lock().await;
             if reg.clients.len() >= self.cfg.server.max_clients {
@@ -493,6 +494,7 @@ impl Server {
             reg.next_id += 1;
             reg.next_id
         };
+        tracing::debug!(conn = id, "connection registered in the map");
         let (mut conn, write) = crate::irc::client::Connection::new(stream);
         let (tx, writer) = spawn_writer(write);
         let session = Session::new(id, peer.to_string(), tx);
@@ -519,6 +521,9 @@ impl Server {
                     continue;
                 }
             };
+            if msg.cmd() != "PONG" {
+                tracing::debug!(conn = id, cmd = %msg.cmd(), "line dispatched");
+            }
             if let Err(e) = self.dispatch(id, msg).await {
                 tracing::debug!(conn = id, "dispatch error: {e}");
                 self.raw_notice(id, "river", &format!("Error: {e}")).await;
@@ -1383,11 +1388,18 @@ impl Server {
             // each new client hangs before its first reply, and shutdown
             // hangs in `disconnect_all`. A persona never changes mid
             // connection, so reading it a moment early is safe.
+            // This persona is read *before* the registry lock below: it takes
+            // the same mutex, and awaiting it while holding the guard is a
+            // self-deadlock that freezes every connection on the gateway —
+            // each new client hangs before its first reply, and shutdown
+            // hangs in `disconnect_all`. A persona never changes mid
+            // connection, so reading it a moment early is safe.
+            let my_persona = self.persona_of(id).await;
             let taken = {
                 let reg = self.reg.lock().await;
                 if let Some(other) = reg.conn_by_nick(requested) {
                     let owner = reg.clients.get(&other).and_then(|c| c.persona.clone());
-                    match (owner, self.persona_of(id).await) {
+                    match (owner, my_persona) {
                         (Some(a), Some(b)) if a == b => false, // same persona: allow
                         _ => true,
                     }
@@ -1509,6 +1521,14 @@ impl Server {
             }
         };
         if !ready || negotiating || !has_nick || !has_user {
+            tracing::debug!(
+                conn = id,
+                ready,
+                negotiating,
+                has_nick,
+                has_user,
+                "registration not ready yet"
+            );
             return Ok(());
         }
 
@@ -1520,6 +1540,7 @@ impl Server {
                 reg.clients.get(&id).and_then(|c| c.pass.clone())
             };
             if let Some(token) = token {
+                tracing::debug!(conn = id, "resolving PASS token");
                 match self.resolve_persona(&token).await {
                     Some(p) => {
                         let mut reg = self.reg.lock().await;
@@ -1542,6 +1563,7 @@ impl Server {
             }
         }
 
+        tracing::debug!(conn = id, persona = ?persona, "auth resolved");
         if persona.is_none() && self.cfg.server.require_auth {
             self.numeric_to(
                 id,
@@ -1617,6 +1639,7 @@ impl Server {
             .unwrap_or(false);
 
         if let Some(p) = &persona {
+            tracing::debug!(conn = id, "sending AttachPersona");
             let (tx, rx) = oneshot::channel();
             if self
                 .bridge
@@ -1628,6 +1651,7 @@ impl Server {
                 .await
                 .is_ok()
             {
+                tracing::debug!(conn = id, "AttachPersona answered");
                 if let Ok(Ok(channels)) = rx.await {
                     if auto_join {
                         for chan in channels {

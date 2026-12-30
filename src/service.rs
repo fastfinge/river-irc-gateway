@@ -394,6 +394,76 @@ mod tests {
         );
     }
 
+    /// Regression: `NICK` for a nickname another connection holds used to
+    /// await `persona_of` while holding the registry lock — the same mutex —
+    /// a self-deadlock. Every later connection then hung before its first
+    /// reply, including shutdown. Asking for a taken nick must be answered,
+    /// and the gateway must keep serving afterwards.
+    #[tokio::test]
+    async fn asking_for_a_taken_nick_does_not_deadlock_the_gateway() {
+        let (addr, shutdown_tx, run) = start_test_gateway().await;
+        let client = async {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            let a = connect_to(addr, &run).await;
+            let (ra, mut wa) = a.into_split();
+            let mut la = BufReader::new(ra).lines();
+            wa.write_all(b"NICK holder\r\nUSER holder 0 * :h\r\n")
+                .await
+                .unwrap();
+            let mut registered = false;
+            for _ in 0..40 {
+                match tokio::time::timeout(std::time::Duration::from_secs(5), la.next_line()).await
+                {
+                    Ok(Ok(Some(line))) if line.contains(" 001 ") => {
+                        registered = true;
+                        break;
+                    }
+                    Ok(Ok(Some(_))) => continue,
+                    _ => break,
+                }
+            }
+            assert!(registered, "the first client should register");
+
+            let b = connect_to(addr, &run).await;
+            let (rb, mut wb) = b.into_split();
+            let mut lb = BufReader::new(rb).lines();
+            wb.write_all(b"NICK holder\r\nUSER holder2 0 * :h\r\n")
+                .await
+                .unwrap();
+            let mut refused = false;
+            for _ in 0..40 {
+                match tokio::time::timeout(std::time::Duration::from_secs(5), lb.next_line()).await
+                {
+                    Ok(Ok(Some(line))) if line.contains(" 433 ") => {
+                        refused = true;
+                        break;
+                    }
+                    Ok(Ok(Some(_))) => continue,
+                    _ => break,
+                }
+            }
+            assert!(refused, "the taken nick should be refused with 433");
+
+            // The deadlock, when it existed, was silent: this third client
+            // hung before its welcome. It must still be served.
+            let c = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let c = connect_to(addr, &run).await;
+                let (rc, mut wc) = c.into_split();
+                wc.write_all(b"PING after\r\n").await.unwrap();
+                let mut lc = BufReader::new(rc).lines();
+                matches!(
+                    lc.next_line().await,
+                    Ok(Some(line)) if line.contains("PONG")
+                )
+            })
+            .await
+            .unwrap_or(false);
+            assert!(c, "the gateway must answer a new client after the refusal");
+        };
+        client.await;
+        stop_test_gateway(shutdown_tx, run).await;
+    }
+
     /// Regression: text typed in the control channel is a command for the
     /// `river` bot. It used to fall through to the channel send path and be
     /// answered "No such channel" — in a channel the client was joined to.
