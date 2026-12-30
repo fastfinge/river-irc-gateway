@@ -29,7 +29,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use crate::config::RiverConfig;
-use crate::river::riverctl::STREAM_EVENTS;
+use crate::river::riverctl::{self, STREAM_EVENTS};
 use crate::river::{events, IdentityInfo, RiverCtl, RiverEvent, StreamSpec};
 
 /// Extra time the stream check gets beyond its own age bound, so a riverctl
@@ -296,7 +296,7 @@ impl Canary {
         let mut cmd = self.ctl.stream_command(&spec, &cfg);
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
-        let child = match cmd.spawn() {
+        let child = match riverctl::spawn_retrying(&mut cmd).await {
             Ok(child) => child,
             Err(e) => {
                 return Finding::bad(

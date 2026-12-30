@@ -205,13 +205,17 @@ mod tests {
     /// what this harness proves is that the tasks are wired the way `serve`
     /// wires them and that a client can register and be placed in the control
     /// channel.
-    async fn start_test_gateway() -> (std::net::SocketAddr, watch::Sender<bool>, TestRun) {
+    async fn start_test_gateway_once() -> Option<(std::net::SocketAddr, watch::Sender<bool>, TestRun)> {
         // Reserve a free port, then let the server bind it itself.
         let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = probe.local_addr().unwrap();
         drop(probe);
 
         let mut cfg = config_for_tests(&addr.to_string());
+        // A name unique to this port, so the readiness probe below can tell
+        // OUR gateway from another test's that raced us onto the same port:
+        // probe, drop, bind is a classic lost race between two tests.
+        cfg.server.name = format!("rirc-test-{}", addr.port());
         cfg.river.data_dir = std::env::temp_dir().join(format!("rirc-test-{}", addr.port()));
         let cfg = Arc::new(cfg);
 
@@ -238,9 +242,77 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let run = tokio::spawn(server.clone().run(command_rx, shutdown_rx.clone()));
 
-        // Give the listener a moment to come up.
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        (addr, shutdown_tx, run)
+        // Reserving the port and dropping it has a race: the kernel can hand
+        // it to an outgoing connection before the server binds it, the bind
+        // fails, and no client can ever connect. So confirm the listener is
+        // really up; if it is not, throw this attempt away and take a new
+        // port instead of failing the test on a lost race.
+        let mut ready = false;
+        // Generous: on a loaded machine (a CI runner or a busy server) a
+        // test's thread can be starved for seconds at a time.
+        //
+        // Connecting is not enough: if another test's gateway raced us onto
+        // this port, the connect succeeds against the WRONG server and every
+        // later assertion talks to a gateway that is about to stop. So the
+        // probe PINGs and demands a PONG naming this attempt's unique
+        // server name.
+        for _ in 0..400 {
+            if run.is_finished() {
+                break;
+            }
+            if probe_owns(addr, &cfg.server.name).await {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        if ready {
+            Some((addr, shutdown_tx, run))
+        } else {
+            let _ = shutdown_tx.send(true);
+            None
+        }
+    }
+
+    async fn start_test_gateway() -> (std::net::SocketAddr, watch::Sender<bool>, TestRun) {
+        for _ in 0..5 {
+            if let Some(started) = start_test_gateway_once().await {
+                return started;
+            }
+        }
+        panic!("could not start the test gateway on any free port");
+    }
+
+    /// Is the gateway on `addr` really OURS? Connect, PING, and require a PONG
+    /// naming `server_name` — the name is unique to this attempt, so another
+    /// test's gateway that won the port race answers with its own name and
+    /// fails the check. PING is answered before registration, so no handshake
+    /// is needed.
+    async fn probe_owns(addr: std::net::SocketAddr, server_name: &str) -> bool {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let Ok(stream) = tokio::net::TcpStream::connect(addr).await else {
+            return false;
+        };
+        let (read, mut write) = stream.into_split();
+        if write.write_all(b"PING probe\r\n").await.is_err() {
+            return false;
+        }
+        let mut lines = BufReader::new(read).lines();
+        // The PONG is the first line; a couple of reads covers a server that
+        // greets before answering.
+        for _ in 0..4 {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                lines.next_line(),
+            )
+            .await
+            {
+                Ok(Ok(Some(line))) if line.contains(server_name) => return true,
+                Ok(Ok(Some(_))) => continue,
+                _ => return false,
+            }
+        }
+        false
     }
 
     async fn stop_test_gateway(shutdown_tx: watch::Sender<bool>, run: TestRun) {
@@ -248,14 +320,46 @@ mod tests {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), run).await;
     }
 
+    /// Connect to the test gateway, retrying: even a confirmed listener can
+    /// refuse a connection for a moment under load. The budget is generous
+    /// because a loaded machine can starve a test thread for seconds.
+    ///
+    /// Takes the server task so a failure can say whether the server died
+    /// (and with what) or is alive and just not accepting.
+    async fn connect_to(
+        addr: std::net::SocketAddr,
+        run: &TestRun,
+    ) -> tokio::net::TcpStream {
+        let mut last_err = None;
+        match tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                match tokio::net::TcpStream::connect(addr).await {
+                    Ok(s) => return Some(s),
+                    Err(e) => {
+                        last_err = Some(e);
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                }
+            }
+        })
+        .await
+        {
+            Ok(Some(s)) => s,
+            _ => panic!(
+                "the gateway never accepted a connection: server_task_finished={} last_error={:?}",
+                run.is_finished(),
+                last_err
+            ),
+        }
+    }
+
     #[tokio::test]
     async fn binds_and_registers_a_client_without_river() {
         let (addr, shutdown_tx, run) = start_test_gateway().await;
 
-        // Then talk to it.
         let client = async {
             use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let stream = connect_to(addr, &run).await;
             let (read, mut write) = stream.into_split();
             let mut lines = BufReader::new(read).lines();
             write.write_all(b"CAP LS 302\r\n").await.unwrap();
@@ -308,7 +412,7 @@ mod tests {
 
         let client = async {
             use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let stream = connect_to(addr, &run).await;
             let (read, mut write) = stream.into_split();
             let mut lines = BufReader::new(read).lines();
             write.write_all(b"NICK tester\r\n").await.unwrap();

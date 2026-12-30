@@ -95,6 +95,30 @@ impl CmdOutput {
     }
 }
 
+/// Spawn a command, retrying `ETXTBSY` ("Text file busy") for a short while.
+///
+/// A file that was just written (a test's fake riverctl) or is being replaced
+/// on disk (an operator upgrading riverctl, or a wrapper script) can briefly
+/// refuse to be executed. That is transient by nature, so a few short retries
+/// turn it from a failure into a hiccup. Everywhere the gateway starts
+/// riverctl goes through here.
+pub async fn spawn_retrying(cmd: &mut Command) -> std::io::Result<tokio::process::Child> {
+    const ATTEMPTS: u32 = 6;
+    /// `ETXTBSY` on Linux; never produced elsewhere, so the retry simply
+    /// never fires on other platforms.
+    const ETXTBSY: i32 = 26;
+    for attempt in 1..=ATTEMPTS {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(e) if e.raw_os_error() == Some(ETXTBSY) && attempt < ATTEMPTS => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
+
 /// The `riverctl` binary and the options every invocation shares.
 #[derive(Debug, Clone)]
 pub struct RiverCtl {
@@ -167,7 +191,7 @@ impl RiverCtl {
         cmd.args(args);
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
-        let child = cmd.spawn().with_context(|| {
+        let child = spawn_retrying(&mut cmd).await.with_context(|| {
             format!(
                 "running `{}` (is riverctl installed?)",
                 self.program.display()
@@ -242,15 +266,21 @@ impl RiverCtl {
         let mut cmd = Command::new(&self.program);
         cmd.arg("--version");
         cmd.stdin(Stdio::null());
-        let out = tokio::time::timeout(Duration::from_secs(20), cmd.output())
-            .await
-            .map_err(|_| anyhow!("`riverctl --version` timed out"))?
-            .with_context(|| {
-                format!(
-                    "running `{}` (is riverctl installed?)",
-                    self.program.display()
-                )
-            })?;
+        let out = tokio::time::timeout(
+            Duration::from_secs(20),
+            Box::pin(async move {
+                let child = spawn_retrying(&mut cmd).await?;
+                child.wait_with_output().await
+            }),
+        )
+        .await
+        .map_err(|_| anyhow!("`riverctl --version` timed out"))?
+        .with_context(|| {
+            format!(
+                "running `{}` (is riverctl installed?)",
+                self.program.display()
+            )
+        })?;
         if !out.status.success() {
             bail!("riverctl --version failed");
         }
@@ -411,6 +441,94 @@ impl RiverCtl {
             .run_json(config_dir, &["-f", "json", "message", "send", room, text])
             .await?;
         Ok(parsed.message_id)
+    }
+
+    /// Reply to a message with River's own reply, rather than a send with a
+    /// quote pasted into the text: the room records what is being answered, and
+    /// the readable copy of the reply carries verified author and preview
+    /// fields. Returns the new message's id, like [`Self::send_message`].
+    pub async fn reply_message(
+        &self,
+        config_dir: &Path,
+        room: &str,
+        message_id: &str,
+        text: &str,
+    ) -> Result<Option<String>> {
+        #[derive(Deserialize)]
+        struct Sent {
+            #[serde(default)]
+            message_id: Option<String>,
+        }
+        let parsed: Sent = self
+            .run_json(
+                config_dir,
+                &["-f", "json", "message", "reply", room, message_id, text],
+            )
+            .await?;
+        Ok(parsed.message_id)
+    }
+
+    /// Add a reaction (`emoji` as given) to a message.
+    pub async fn react(
+        &self,
+        config_dir: &Path,
+        room: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<()> {
+        self.run_ok(
+            config_dir,
+            &["-f", "json", "message", "react", room, message_id, emoji],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Remove one of the persona's own reactions from a message.
+    pub async fn unreact(
+        &self,
+        config_dir: &Path,
+        room: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<()> {
+        self.run_ok(
+            config_dir,
+            &["-f", "json", "message", "unreact", room, message_id, emoji],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Replace the text of a message this persona sent.
+    pub async fn edit_message(
+        &self,
+        config_dir: &Path,
+        room: &str,
+        message_id: &str,
+        text: &str,
+    ) -> Result<()> {
+        self.run_ok(
+            config_dir,
+            &["-f", "json", "message", "edit", room, message_id, text],
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Delete a message this persona sent.
+    pub async fn delete_message(
+        &self,
+        config_dir: &Path,
+        room: &str,
+        message_id: &str,
+    ) -> Result<()> {
+        self.run_ok(
+            config_dir,
+            &["-f", "json", "message", "delete", room, message_id],
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Set the persona's River nickname in a room.

@@ -21,6 +21,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::config::RiverConfig;
+use crate::river::riverctl;
 use crate::river::{events, RiverCtl, RiverEvent};
 
 /// An uptime below this counts as a "rapid" failure for storm detection.
@@ -108,7 +109,10 @@ impl StreamSupervisor {
                     .await;
 
                 let mut cmd = self.ctl.stream_command(&spec, &self.cfg);
-                let mut child = match cmd.spawn() {
+                // The same transient "Text file busy" retry everywhere else
+                // uses: a riverctl being replaced on disk must not look like
+                // a dead supervisor.
+                let mut child = match riverctl::spawn_retrying(&mut cmd).await {
                     Ok(child) => child,
                     Err(e) => {
                         // riverctl missing entirely: report, back off, retry
