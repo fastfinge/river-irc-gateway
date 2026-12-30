@@ -111,7 +111,7 @@ pub async fn serve(cfg: Arc<Config>, allow_empty: bool) -> Result<()> {
 
     // Supervise every room stream. These keep running whether or not anyone is
     // connected over IRC, so a client that joins later sees a live room.
-    let streams = bridge.clone().start_streams().await;
+    bridge.clone().start_streams().await;
     tokio::spawn(bridge.clone().run_requests(request_rx));
     {
         // Tripwire: nothing else polls this JoinHandle, and a panic in a
@@ -165,9 +165,7 @@ pub async fn serve(cfg: Arc<Config>, allow_empty: bool) -> Result<()> {
     let server_task = tokio::spawn(server.clone().run(command_rx, shutdown_rx.clone()));
     let result = server_task.await;
     let _ = shutdown_tx.send(true);
-    for stream in streams {
-        stream.abort();
-    }
+    bridge.stop_streams().await;
     result.context("the server task panicked")?
 }
 
@@ -205,7 +203,8 @@ mod tests {
     /// what this harness proves is that the tasks are wired the way `serve`
     /// wires them and that a client can register and be placed in the control
     /// channel.
-    async fn start_test_gateway_once() -> Option<(std::net::SocketAddr, watch::Sender<bool>, TestRun)> {
+    async fn start_test_gateway_once(
+    ) -> Option<(std::net::SocketAddr, watch::Sender<bool>, TestRun)> {
         // Reserve a free port, then let the server bind it itself.
         let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = probe.local_addr().unwrap();
@@ -301,12 +300,7 @@ mod tests {
         // The PONG is the first line; a couple of reads covers a server that
         // greets before answering.
         for _ in 0..4 {
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                lines.next_line(),
-            )
-            .await
-            {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), lines.next_line()).await {
                 Ok(Ok(Some(line))) if line.contains(server_name) => return true,
                 Ok(Ok(Some(_))) => continue,
                 _ => return false,
@@ -326,10 +320,7 @@ mod tests {
     ///
     /// Takes the server task so a failure can say whether the server died
     /// (and with what) or is alive and just not accepting.
-    async fn connect_to(
-        addr: std::net::SocketAddr,
-        run: &TestRun,
-    ) -> tokio::net::TcpStream {
+    async fn connect_to(addr: std::net::SocketAddr, run: &TestRun) -> tokio::net::TcpStream {
         let mut last_err = None;
         match tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {

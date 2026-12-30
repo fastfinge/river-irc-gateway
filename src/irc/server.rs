@@ -23,7 +23,7 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio::task::JoinHandle;
 
 use crate::auth::TokenStore;
-use crate::bridge::{BridgeRequest, Catalog, SendOutcome};
+use crate::bridge::{BridgeRequest, Catalog, RoomChange, SendOutcome};
 use crate::config::Config;
 use crate::irc::client::{decode_sasl_plain, spawn_writer, ConnId, SaslState, Session};
 use crate::irc::protocol::{self, numeric, split_for_irc, Message, SASL_MECHS, SUPPORTED_CAPS};
@@ -39,6 +39,87 @@ const TICK: Duration = Duration::from_secs(5);
 /// is most likely to understand.
 fn first_tag<'a>(msg: &'a Message, names: &[&str]) -> Option<&'a str> {
     names.iter().find_map(|name| msg.get_tag(name))
+}
+
+/// A room being added or removed, as the control channel would say it.
+///
+/// One line per sentence: a NOTICE carries one line, and the bridge's refusals
+/// are paragraphs of guidance (what an invitation-only room needs, what a PART
+/// could have named) rather than single lines.
+fn room_change_lines(change: &RoomChange) -> Vec<String> {
+    fn paragraphs(text: &str) -> Vec<String> {
+        text.lines()
+            .map(|line| line.trim())
+            .filter(|line| !line.is_empty())
+            .map(|line| line.to_string())
+            .collect()
+    }
+
+    match change {
+        RoomChange::Added {
+            channel,
+            room,
+            room_name,
+            already,
+            note,
+        } => {
+            let name = room_name.clone().unwrap_or_else(|| room.clone());
+            let mut lines = if *already {
+                vec![format!(
+                    "Already in River room \"{name}\" ({room}); it is {channel}."
+                )]
+            } else {
+                vec![format!(
+                    "Joined River room \"{name}\" ({room}) and saved it in the config, so it \
+                     survives a restart."
+                )]
+            };
+            if !*already {
+                lines.push(format!("It is {channel} now."));
+            }
+            if let Some(note) = note {
+                lines.extend(paragraphs(note));
+            }
+            lines
+        }
+        RoomChange::Removed {
+            channel,
+            room,
+            channel_gone,
+            note,
+        } => {
+            let mut lines = vec![format!(
+                "Left River room {room} and removed it from the config."
+            )];
+            lines.push(if *channel_gone {
+                format!("{channel} is gone: no other persona is in that room.")
+            } else {
+                format!("{channel} stays: another persona is still in that room.")
+            });
+            if let Some(note) = note {
+                lines.extend(paragraphs(note));
+            }
+            lines
+        }
+        RoomChange::Refused { reason } => paragraphs(reason),
+    }
+}
+
+/// What a control-channel `JOIN` names: the room, the River nickname to join
+/// under, and a channel name to present it as, in any order — a `#name` is the
+/// channel, the first bare word is the room, the second is the nickname.
+fn parse_join_args(args: &[&str]) -> (Option<String>, Option<String>, Option<String>) {
+    let (mut room, mut nickname, mut channel) = (None, None, None);
+    for token in args {
+        if token.starts_with('#') && channel.is_none() {
+            channel = Some(token.to_string());
+        } else if room.is_none() {
+            room = Some(token.to_string());
+        } else if nickname.is_none() {
+            nickname = Some(token.to_string());
+        }
+    }
+    (room, nickname, channel)
 }
 
 /// A nickname/host pair for something that happened in River. River members
@@ -412,7 +493,6 @@ impl Server {
             reg.next_id += 1;
             reg.next_id
         };
-
         let (mut conn, write) = crate::irc::client::Connection::new(stream);
         let (tx, writer) = spawn_writer(write);
         let session = Session::new(id, peer.to_string(), tx);
@@ -1297,6 +1377,12 @@ impl Server {
             (old, registered, ours)
         };
         if !is_ours {
+            // This persona is read *before* the registry lock below: it takes
+            // the same mutex, and awaiting it while holding the guard is a
+            // self-deadlock that freezes every connection on the gateway —
+            // each new client hangs before its first reply, and shutdown
+            // hangs in `disconnect_all`. A persona never changes mid
+            // connection, so reading it a moment early is safe.
             let taken = {
                 let reg = self.reg.lock().await;
                 if let Some(other) = reg.conn_by_nick(requested) {
@@ -1767,31 +1853,8 @@ impl Server {
         let reason = msg.param(1).unwrap_or("Leaving").to_string();
         for target in targets.split(',') {
             let lower = protocol::irc_lower(target);
-            let (display, was_in) = {
-                let mut reg = self.reg.lock().await;
-                let Some(client) = reg.clients.get_mut(&id) else {
-                    return Ok(());
-                };
-                let was_in = client.channels.remove(&lower);
-                let display = reg
-                    .channels
-                    .get(&lower)
-                    .map(|c| c.name.clone())
-                    .unwrap_or_else(|| target.to_string());
-                if let Some(chan) = reg.channels.get_mut(&lower) {
-                    chan.members.remove(&id);
-                }
-                let empty = reg
-                    .channels
-                    .get(&lower)
-                    .map(|c| c.members.is_empty())
-                    .unwrap_or(false);
-                if empty {
-                    reg.channels.remove(&lower);
-                }
-                (display, was_in)
-            };
-            if !was_in {
+            if !self.in_channel(id, &lower).await {
+                let display = self.channel_display(target);
                 self.numeric_to(
                     id,
                     numeric::ERR_NOTONCHANNEL,
@@ -1800,18 +1863,62 @@ impl Server {
                 .await;
                 continue;
             }
+            self.part_conns(&[id], &lower, &reason).await;
+        }
+        Ok(())
+    }
+
+    /// Take these connections out of a channel: each gets a PART, everyone left
+    /// in the channel is told, and the channel is forgotten once its last
+    /// member has gone.
+    ///
+    /// Connections that are not in the channel are skipped rather than
+    /// complained about: whether they were supposed to be there is the caller's
+    /// business (`handle_part` answers that with `ERR_NOTONCHANNEL`, the room
+    /// commands remove whole channels).
+    async fn part_conns(&self, ids: &[ConnId], lower: &str, reason: &str) {
+        let mut leaving: Vec<(ConnId, String)> = Vec::new();
+        {
+            let mut reg = self.reg.lock().await;
+            let display = reg
+                .channels
+                .get(lower)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| lower.to_string());
+            for id in ids {
+                let was_in = match reg.clients.get_mut(id) {
+                    Some(client) => client.channels.remove(lower),
+                    None => false,
+                };
+                if !was_in {
+                    continue;
+                }
+                if let Some(chan) = reg.channels.get_mut(lower) {
+                    chan.members.remove(id);
+                }
+                leaving.push((*id, display.clone()));
+            }
+            let empty = reg
+                .channels
+                .get(lower)
+                .map(|c| c.members.is_empty())
+                .unwrap_or(false);
+            if empty {
+                reg.channels.remove(lower);
+            }
+        }
+        for (id, display) in leaving {
             let prefix = self.self_prefix(id).await;
             let part =
-                Message::with_params("PART", [display.clone(), reason.clone()]).prefix(prefix);
-            self.broadcast(&lower, part, Some(id)).await;
+                Message::with_params("PART", [display.clone(), reason.to_string()]).prefix(prefix);
+            self.broadcast(lower, part, Some(id)).await;
             self.raw_send(
                 id,
-                Message::with_params("PART", [display, reason.clone()])
+                Message::with_params("PART", [display, reason.to_string()])
                     .prefix(self.cfg.server.name.clone()),
             )
             .await;
         }
-        Ok(())
     }
 
     async fn handle_topic(&self, id: ConnId, msg: &Message) -> Result<()> {
@@ -2495,7 +2602,8 @@ impl Server {
     async fn control_command(&self, id: ConnId, text: &str) -> Result<()> {
         let mut parts = text.split_whitespace();
         let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
-        let arg = parts.next().unwrap_or("").to_string();
+        let args: Vec<&str> = parts.collect();
+        let arg = args.first().copied().unwrap_or("").to_string();
         match cmd.as_str() {
             "" => {}
             "HELP" => {
@@ -2504,6 +2612,11 @@ impl Server {
                     "HELP      this text",
                     "ROOMS     list the rooms you can see, and your identity in each",
                     "WHOAMI    which River identity this connection speaks as",
+                    "JOIN      add a room to this persona: an invitation code, a share link,",
+                    "          a room handle or a room key. Optionally a River nickname,",
+                    "          then a #channel name: JOIN <room> [nickname] [#channel]",
+                    "PART      leave a room: PART <#channel|room key|handle|room name>",
+                    "          (also LEAVE, REMOVE; ADD is another spelling of JOIN)",
                     "STATUS    health of the River streams and the node",
                     "LIST      the usual IRC channel list",
                 ];
@@ -2511,6 +2624,8 @@ impl Server {
                     self.raw_notice(id, "river", line).await;
                 }
             }
+            "JOIN" | "ADD" => self.control_join(id, &args).await,
+            "PART" | "LEAVE" | "REMOVE" => self.control_part(id, &arg).await,
             "ROOMS" => {
                 let persona = self.persona_of(id).await;
                 let rows: Vec<String> = {
@@ -2605,8 +2720,190 @@ impl Server {
                 .await;
             }
         }
-        let _ = arg;
         Ok(())
+    }
+
+    /// Send operator-facing text from the `river` bot, one notice per line.
+    ///
+    /// The bot's text is not always short: a refusal quotes riverctl's own
+    /// error, and a room reference can be a 396-character invitation code. A
+    /// NOTICE that overruns the 512-byte line limit is dropped or truncated by
+    /// clients, so it is chunked here the same way a long River message is.
+    async fn control_notice(&self, id: ConnId, text: &str) {
+        for chunk in split_for_irc(text, self.cfg.server.line_split_bytes) {
+            self.raw_notice(id, "river", &chunk).await;
+        }
+    }
+
+    /// The same, for text already split into one line per sentence.
+    async fn control_notice_lines(&self, id: ConnId, lines: Vec<String>) {
+        for line in lines {
+            self.control_notice(id, &line).await;
+        }
+    }
+
+    /// `JOIN <room> [nickname] [#channel]` in the control channel: add a room
+    /// to the persona this connection speaks as.
+    ///
+    /// Everything River needs is in the room reference — an invitation code, a
+    /// share link, a room handle, or the key — because that is what a person
+    /// has on their clipboard. The nickname only matters the first time: it is
+    /// what accepting an invitation or joining a room records, so it defaults
+    /// to this persona's IRC nick. The connection lands in the channel the
+    /// moment the room is being relayed.
+    async fn control_join(&self, id: ConnId, args: &[&str]) {
+        let (target, nickname, channel) = parse_join_args(args);
+        let Some(target) = target else {
+            self.control_notice(
+                id,
+                "JOIN <room> [nickname] [#channel]: give an invitation code, a share link, a \
+                 room handle or a room key.",
+            )
+            .await;
+            return;
+        };
+        let persona = self.persona_of(id).await;
+        if persona.is_none() {
+            self.control_notice(
+                id,
+                "This connection is anonymous (read-only). Authenticate with a session token to \
+                 change rooms.",
+            )
+            .await;
+            return;
+        }
+        let nickname = nickname.or_else(|| {
+            persona
+                .as_deref()
+                .and_then(|p| self.cfg.persona(p))
+                .map(|p| p.nick.clone())
+        });
+
+        let (tx, rx) = oneshot::channel();
+        // A bridge that is not running drops the reply channel too, so both
+        // ways of failing come out of the one check below.
+        let _ = self
+            .bridge
+            .send(BridgeRequest::AddRoom {
+                persona,
+                target,
+                nickname,
+                channel,
+                reply: tx,
+            })
+            .await;
+        let Ok(change) = rx.await else {
+            self.control_notice(
+                id,
+                "The bridge did not answer the room change; check STATUS.",
+            )
+            .await;
+            return;
+        };
+
+        let joined = match &change {
+            RoomChange::Added { channel, .. } => Some(channel.clone()),
+            _ => None,
+        };
+        self.control_notice_lines(id, room_change_lines(&change))
+            .await;
+        if let Some(channel) = joined {
+            self.join_channel_locally(id, &channel).await;
+        }
+    }
+
+    /// `PART <room>` in the control channel: take a room away from the persona
+    /// this connection speaks as.
+    ///
+    /// This is a River membership, not an IRC channel membership: the room is
+    /// left on River, its stream stops, and the config forgets it. Clients that
+    /// were in the channel are taken out of it, because it is not a room any
+    /// more.
+    async fn control_part(&self, id: ConnId, target: &str) {
+        if target.is_empty() {
+            self.control_notice(
+                id,
+                "PART <#channel|room key|handle|room name>: name the room to leave.",
+            )
+            .await;
+            return;
+        }
+        if protocol::irc_lower(target) == protocol::irc_lower(&self.cfg.server.control_channel) {
+            self.control_notice(
+                id,
+                &format!(
+                    "{} is the control channel, not a River room. ROOMS lists the rooms you are \
+                     in.",
+                    self.cfg.server.control_channel
+                ),
+            )
+            .await;
+            return;
+        }
+        let persona = self.persona_of(id).await;
+        let Some(persona) = persona else {
+            self.control_notice(
+                id,
+                "This connection is anonymous (read-only). Authenticate with a session token to \
+                 change rooms.",
+            )
+            .await;
+            return;
+        };
+
+        let (tx, rx) = oneshot::channel();
+        let _ = self
+            .bridge
+            .send(BridgeRequest::RemoveRoom {
+                persona: Some(persona.clone()),
+                target: target.to_string(),
+                reply: tx,
+            })
+            .await;
+        let Ok(change) = rx.await else {
+            self.control_notice(
+                id,
+                "The bridge did not answer the room change; check STATUS.",
+            )
+            .await;
+            return;
+        };
+
+        let gone = match &change {
+            RoomChange::Removed {
+                channel,
+                channel_gone,
+                ..
+            } => Some((channel.clone(), *channel_gone)),
+            _ => None,
+        };
+        self.control_notice_lines(id, room_change_lines(&change))
+            .await;
+        if let Some((channel, channel_gone)) = gone {
+            let lower = protocol::irc_lower(&channel);
+            let ids: Vec<ConnId> = {
+                let reg = self.reg.lock().await;
+                let all = reg.clients_in(&lower);
+                if channel_gone {
+                    // The channel is no longer a room at all, so nobody can
+                    // stay in it.
+                    all
+                } else {
+                    // Another persona is still in that room: the channel is
+                    // fine, this persona's connections are not in it any more.
+                    all.into_iter()
+                        .filter(|conn| {
+                            reg.clients
+                                .get(conn)
+                                .map(|c| c.persona.as_deref() == Some(persona.as_str()))
+                                .unwrap_or(false)
+                        })
+                        .collect()
+                }
+            };
+            self.part_conns(&ids, &lower, "That room was left on River")
+                .await;
+        }
     }
 
     // ---- housekeeping ----------------------------------------------------
@@ -2639,5 +2936,79 @@ impl Server {
         for id in dead {
             self.quit(id, "Ping timeout").await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_args_are_taken_in_any_order() {
+        let (room, nick, channel) = parse_join_args(&["#river-lounge", "HTXwr8kntVujdX3jm3yrau"]);
+        assert_eq!(room.as_deref(), Some("HTXwr8kntVujdX3jm3yrau"));
+        assert!(nick.is_none());
+        assert_eq!(channel.as_deref(), Some("#river-lounge"));
+
+        let (room, nick, channel) =
+            parse_join_args(&["HTXwr8kntVujdX3jm3yrau", "samue", "#river-lounge"]);
+        assert_eq!(room.as_deref(), Some("HTXwr8kntVujdX3jm3yrau"));
+        assert_eq!(nick.as_deref(), Some("samue"));
+        assert_eq!(channel.as_deref(), Some("#river-lounge"));
+
+        // An invitation code is one long word with no `#` in it.
+        let code = "k".repeat(300);
+        let (room, nick, channel) = parse_join_args(&[&code]);
+        assert_eq!(room.as_deref(), Some(code.as_str()));
+        assert!(nick.is_none() && channel.is_none());
+
+        let (room, _, _) = parse_join_args(&[]);
+        assert!(room.is_none(), "nothing to join");
+    }
+
+    #[test]
+    fn room_change_lines_say_what_happened() {
+        let added = room_change_lines(&RoomChange::Added {
+            channel: "#river-lounge-c5a5".into(),
+            room: "KEY".into(),
+            room_name: Some("Lounge".into()),
+            already: false,
+            note: None,
+        });
+        assert!(added[0].contains("Joined River room \"Lounge\" (KEY)"));
+        assert!(added.iter().any(|line| line.contains("#river-lounge-c5a5")));
+
+        // Already being in the room is not an error, and not a "joined" either.
+        let already = room_change_lines(&RoomChange::Added {
+            channel: "#river-lounge-c5a5".into(),
+            room: "KEY".into(),
+            room_name: None,
+            already: true,
+            note: None,
+        });
+        assert!(already[0].starts_with("Already in River room"));
+        assert_eq!(already.len(), 1);
+
+        // A refusal is a paragraph of guidance, and a NOTICE is one line.
+        let refused = room_change_lines(&RoomChange::Refused {
+            reason: "First line.\n\nSecond line.  \n".into(),
+        });
+        assert_eq!(
+            refused,
+            vec!["First line.".to_string(), "Second line.".to_string()]
+        );
+
+        // Something that went wrong *after* the change is reported, not
+        // swallowed: the room is live, the config just did not take it.
+        let removed = room_change_lines(&RoomChange::Removed {
+            channel: "#river-lounge-c5a5".into(),
+            room: "KEY".into(),
+            channel_gone: false,
+            note: Some("The config file was not updated.".into()),
+        });
+        assert!(removed.iter().any(|line| line.contains("stays")));
+        assert!(removed
+            .iter()
+            .any(|line| line == "The config file was not updated."));
     }
 }

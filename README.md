@@ -40,7 +40,8 @@ Tested against `riverctl` 0.2.38 and a Freenet v1.0.0 node.
 * **Bans, nickname changes and room changes** are notices in the channel, from
   the member who did it.
 * The gateway itself lives in a control channel (`#river` by default) as a
-  `river` bot: `HELP`, `ROOMS`, `WHOAMI`, `STATUS`, `LIST`.
+  `river` bot: `HELP`, `ROOMS`, `WHOAMI`, `STATUS`, `LIST`, and `JOIN` / `PART`
+  to add and remove rooms (see [Rooms from IRC](#rooms-from-irc)).
 
 Each of the IRCv3 forms is only legal for a client that negotiated the
 capability, and is invisible to one that did not, so the readable notice still
@@ -192,6 +193,36 @@ To check what a persona actually signs as, `river-irc-gateway identity whoami
   your other connections on the same persona; everyone else, on IRC or in River,
   sees it normally.
 
+## Rooms from IRC
+
+A room can be added to, or taken away from, the persona a connection speaks as
+without touching the server: the config file and the running gateway are both
+updated, so the change survives a restart.
+
+```text
+JOIN <invitation code, share link, handle or room key> [nickname] [#channel]
+PART <#channel, room key, handle or room name>
+```
+
+`JOIN` in the control channel is the same thing as `river-irc-gateway room join`
+on the host: it redeems the invitation (or joins the key directly), learns the
+persona's identity in the room, starts relaying it, and writes it to the config.
+The nickname is only used the first time — it is what accepting an invitation
+records — and defaults to the persona's IRC nick. The connection is put into the
+new channel as soon as the room is being relayed.
+
+`PART` is the same as `river-irc-gateway room remove`: the persona leaves the
+room on River, its stream stops, the channel goes away, and the config forgets
+it. Naming anything else about the room works too — its handle, its key, or the
+room's own name. If another persona is in the same room, only this persona
+leaves, and the channel stays for the others.
+
+Both are also spelled `ADD` and `LEAVE`/`REMOVE`. They need an authenticated
+connection: an anonymous one is read-only and is told so. Anything that goes
+wrong after the change took effect is reported rather than hidden — a config
+file that could not be written, or a River leave the node did not confirm (the
+membership then stays in `riverctl`'s store and can be retried by hand).
+
 ## Commands
 
 ```text
@@ -199,7 +230,7 @@ river-irc-gateway serve                        run the gateway
 river-irc-gateway init                         write a starter config
 river-irc-gateway doctor                       check a deployment, one line per check
 river-irc-gateway persona add|remove|list      the River identities the gateway speaks as
-river-irc-gateway room add|create|join|list    the rooms a persona takes part in
+river-irc-gateway room add|create|join|remove|list  the rooms a persona takes part in
 river-irc-gateway identity import|export|whoami  move River identities in and out
 river-irc-gateway token add|list|revoke        IRC session tokens
 ```

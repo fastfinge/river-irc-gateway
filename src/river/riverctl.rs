@@ -293,6 +293,93 @@ impl RiverCtl {
             .await
     }
 
+    /// Just the owner keys of every stored room: the room list's identity, in
+    /// the order riverctl prints it.
+    pub async fn owner_keys(&self, config_dir: &Path) -> Result<Vec<String>> {
+        Ok(self
+            .room_list(config_dir)
+            .await?
+            .into_iter()
+            .filter_map(|r| r.owner_key)
+            .collect())
+    }
+
+    /// Join a room as this persona, by whatever the caller happens to hold: an
+    /// invitation code, a share link, a short handle, or the owner key.
+    ///
+    /// Returns the room's owner key, or `None` when the join went through but
+    /// the room is not in the store yet (an accepted invitation takes a moment
+    /// to arrive over the network).
+    ///
+    /// The membership check is not a formality: `riverctl room join <key>`
+    /// exits 0 while doing nothing but *explaining* that an invitation is
+    /// needed, so the exit status proves nothing and the room list is the only
+    /// evidence that there is something to bridge. Both the CLI (`room join`)
+    /// and the IRC bot (`JOIN`) go through here, so the two cannot drift.
+    pub async fn join_room(
+        &self,
+        config_dir: &Path,
+        target: &str,
+        nickname: Option<&str>,
+    ) -> Result<Option<String>> {
+        let target = Self::room_id_from_input(target);
+        if Self::looks_like_invitation_code(&target) {
+            let before = self.owner_keys(config_dir).await?;
+            self.invite_accept(config_dir, &target, nickname).await?;
+            // An accepted invitation lands in the store a moment later, so
+            // look a few times before calling it a failure.
+            for _ in 0..5 {
+                if let Some(key) = self
+                    .owner_keys(config_dir)
+                    .await?
+                    .into_iter()
+                    .find(|k| !before.contains(k))
+                {
+                    return Ok(Some(key));
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            return Ok(None);
+        }
+
+        let room_id = if Self::looks_like_handle(&target) {
+            self.resolve_handle(config_dir, &target).await?
+        } else {
+            target
+        };
+        let mut args: Vec<&str> = vec!["room", "join", &room_id];
+        if let Some(nick) = nickname {
+            args.push("--nickname");
+            args.push(nick);
+        }
+        let out = self.run_ok(config_dir, &args).await?;
+        if !self.owner_keys(config_dir).await?.contains(&room_id) {
+            bail!(
+                "riverctl did not record a membership of room {room_id}, so there would be \
+                 nothing to bridge.\n\n\
+                 If the room is invitation-only, ask a member for an invitation \
+                 (`riverctl invite create <room owner key>` on their side) and join with that \
+                 code instead of the bare room key.\n\n\
+                 If the room admits members by proof of work, it cannot be bridged: riverctl \
+                 keeps no local record of an open membership and so cannot stream or read the \
+                 room back afterwards. The owner can close open admission \
+                 (`riverctl room config {room_id} --public-admission false`) and invite people \
+                 instead.\n\nriverctl said:\n{}",
+                out.trim()
+            );
+        }
+        Ok(Some(room_id))
+    }
+
+    /// Leave a room on River: this drops this persona's stored membership, so
+    /// the room goes from `room list` and can no longer be read or written
+    /// from its store.
+    pub async fn leave_room(&self, config_dir: &Path, room: &str) -> Result<()> {
+        self.run_ok(config_dir, &["-f", "json", "room", "leave", room])
+            .await
+            .map(|_| ())
+    }
+
     /// The room's member roster. Used to seed the IRC nickname map, and
     /// re-read on every stream (re)start, because riverctl's stream does not
     /// report the roster as it is when the stream begins.

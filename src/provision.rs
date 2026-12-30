@@ -635,55 +635,14 @@ pub async fn room_join(
 ) -> Result<()> {
     let config_dir = cfg.persona_dir(persona);
     secure_dir(&config_dir)?;
-    let target = RiverCtl::room_id_from_input(room);
-    let before = owner_keys(ctl, &config_dir).await;
 
-    let joined_key = if RiverCtl::looks_like_invitation_code(&target) {
-        // An invitation code is River's normal way in: accept it and see which
-        // room shows up.
-        ctl.invite_accept(&config_dir, &target, nickname).await?;
-        let after = ctl.room_list(&config_dir).await?;
-        after
-            .iter()
-            .filter_map(|r| r.owner_key.clone())
-            .find(|k| !before.contains(k))
-    } else {
-        let room_id = if RiverCtl::looks_like_handle(&target) {
-            ctl.resolve_handle(&config_dir, &target).await?
-        } else {
-            target.clone()
-        };
-        let mut args: Vec<&str> = vec!["room", "join", &room_id];
-        if let Some(n) = nickname {
-            args.push("--nickname");
-            args.push(n);
-        }
-        let out = ctl.run_ok(&config_dir, &args).await?;
-        println!("{}", out.trim());
-        // `riverctl room join <key>` for a room this persona cannot enter exits
-        // 0 and only *explains* how to get in, so the exit status proves
-        // nothing. The room list does: a stored membership appears there, an
-        // open (proof-of-work) one never does.
-        if !owner_keys(ctl, &config_dir).await.contains(&room_id) {
-            bail!(
-                "riverctl did not record a membership of room {room_id} for this persona, so \
-                 there would be nothing to bridge.\n\n\
-                 If the room is invitation-only, ask a member for an invitation \
-                 (`riverctl invite create <room owner key>` on their side) and join with that \
-                 code instead of the bare room key.\n\n\
-                 If the room admits members by proof of work, it cannot be bridged: riverctl \
-                 keeps no local record of an open membership and so cannot stream or read the \
-                 room back afterwards. The owner can close open admission \
-                 (`riverctl room config {room_id} --public-admission false`) and invite people \
-                 instead.\n\nriverctl said:\n{}",
-                out.trim()
-            );
-        }
-        Some(room_id)
-    };
+    // The join itself lives in `RiverCtl::join_room`, shared with the IRC
+    // bot's `JOIN` command: which riverctl calls are needed, and how to prove
+    // afterwards that a membership really landed, must not be written twice.
+    let joined = ctl.join_room(&config_dir, room, nickname).await?;
 
-    let room_key = match joined_key {
-        Some(k) => k,
+    let room_key = match joined {
+        Some(key) => key,
         None => {
             println!(
                 "Joined, but riverctl has not listed the room yet. Re-run `room join` once \
@@ -715,6 +674,57 @@ pub async fn room_join(
             println!("Persona `{persona}` already lists room {room_key}.");
         }
     }
+    Ok(())
+}
+
+/// Leave a room as this persona and drop it from the config, so the gateway
+/// stops presenting it as a channel.
+///
+/// The River-side leave is attempted first: if the node cannot be reached, the
+/// membership stays in riverctl's store and only the config is changed, which
+/// is reported rather than hidden — otherwise the next `room list` would
+/// disagree with the config for reasons nobody could see.
+pub async fn room_remove(
+    cfg_path: &Path,
+    cfg: &Config,
+    ctl: &RiverCtl,
+    persona: &str,
+    room: &str,
+) -> Result<()> {
+    let mut updated = cfg.clone();
+    let index = updated
+        .personas
+        .iter()
+        .position(|p| p.name == persona)
+        .ok_or_else(|| anyhow!("no persona named `{persona}`"))?;
+    let Some(position) = updated.personas[index]
+        .rooms
+        .iter()
+        .position(|r| r.room == room)
+    else {
+        bail!("persona `{persona}` does not list room {room}");
+    };
+    updated.personas[index].rooms.remove(position);
+
+    let config_dir = cfg.persona_dir(persona);
+    match ctl.leave_room(&config_dir, room).await {
+        Ok(()) => println!("Left room {room} on River."),
+        Err(e) => {
+            println!("River did not confirm the leave: {e}");
+            println!(
+                "  The room is being removed from the config anyway. Its membership is still in \
+                 riverctl's store, so `riverctl room list --config-dir {}` will keep showing it \
+                 until the node answers and `riverctl room leave {room}` succeeds.",
+                config_dir.display()
+            );
+        }
+    }
+    write_config(cfg_path, &updated)?;
+    println!(
+        "Removed room {room} from persona `{persona}` in {}.",
+        cfg_path.display()
+    );
+    println!("Restart the gateway to drop the channel.");
     Ok(())
 }
 

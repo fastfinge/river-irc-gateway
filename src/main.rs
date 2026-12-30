@@ -199,6 +199,14 @@ enum RoomCmd {
         #[arg(long)]
         persona: String,
     },
+    /// Leave a room and drop it from the config
+    Remove {
+        #[arg(long)]
+        persona: String,
+        /// Room owner key (base58) — see `room list`
+        #[arg(long)]
+        room: String,
+    },
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
@@ -355,6 +363,10 @@ async fn main() -> Result<()> {
                 RoomCmd::List { persona } => {
                     provision::unknown_persona(&cfg, &persona)?;
                     provision::room_list_persona(&cfg, &ctl, &persona).await
+                }
+                RoomCmd::Remove { persona, room } => {
+                    provision::unknown_persona(&cfg, &persona)?;
+                    provision::room_remove(&config_path, &cfg, &ctl, &persona, &room).await
                 }
             }
         }

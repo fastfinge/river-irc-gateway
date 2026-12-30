@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio::task::JoinHandle;
 
@@ -180,6 +180,55 @@ pub enum BridgeRequest {
         target: String,
         reply: oneshot::Sender<SendOutcome>,
     },
+    /// Add a room to a persona at runtime: join it on River (by invitation
+    /// code, share link, handle or key), then relay it. The operator asked for
+    /// this over IRC, so the answer goes back to the connection that asked.
+    AddRoom {
+        persona: Option<String>,
+        target: String,
+        /// The River nickname to join under, when the room has never seen this
+        /// persona before.
+        nickname: Option<String>,
+        /// Channel name to present the room as, instead of the derived one.
+        channel: Option<String>,
+        reply: oneshot::Sender<RoomChange>,
+    },
+    /// Remove a room from a persona at runtime: leave it on River, stop
+    /// relaying it, and forget it in the config.
+    RemoveRoom {
+        persona: Option<String>,
+        target: String,
+        reply: oneshot::Sender<RoomChange>,
+    },
+}
+
+/// What came of a room being added or removed.
+#[derive(Debug, Clone)]
+pub enum RoomChange {
+    /// The room is now one of the persona's, and is presented as `channel`.
+    Added {
+        channel: String,
+        room: String,
+        room_name: Option<String>,
+        /// The persona was already in this room, so nothing was joined.
+        already: bool,
+        /// Something went wrong *after* the change took effect — a config file
+        /// that could not be written, a River leave the node did not confirm.
+        /// Reported instead of swallowed: the room is live, but may not
+        /// survive a restart, or may still be a membership on River.
+        note: Option<String>,
+    },
+    /// The room is no longer one of the persona's.
+    Removed {
+        channel: String,
+        room: String,
+        /// No other persona is in that room any more, so the channel itself is
+        /// gone rather than merely invisible to this persona.
+        channel_gone: bool,
+        note: Option<String>,
+    },
+    /// Nothing changed; `reason` is for the operator, newlines included.
+    Refused { reason: String },
 }
 
 #[derive(Debug, Clone)]
@@ -247,8 +296,18 @@ impl Dedupe {
 // ---------------------------------------------------------------------------
 
 /// One persona's rooms, as taken while refreshing the catalog: the persona's
-/// name, where its riverctl state lives, and (room key, may we send) per room.
-type PersonaSnapshot = (String, PathBuf, Vec<(String, bool)>);
+/// name, where its riverctl state lives, and (room config, its config dir) per
+/// room.
+type PersonaSnapshot = (String, PathBuf, Vec<(RoomConfig, PathBuf)>);
+
+/// The channel a room is presented as: an explicit `channel` wins, otherwise
+/// the name is derived from the room's own.
+fn channel_name(room: &str, room_name: Option<&str>, configured: Option<&str>) -> String {
+    match configured {
+        Some(chan) => chan.to_string(),
+        None => crate::config::derive_channel(room, room_name),
+    }
+}
 
 struct PersonaRuntime {
     name: String,
@@ -259,14 +318,28 @@ struct PersonaRuntime {
     sessions: HashSet<u64>,
     /// Serializes riverctl sends for this persona.
     send_lock: Arc<Mutex<()>>,
-    /// Flipped to stop this persona's stream supervisors.
-    shutdown: Option<watch::Sender<bool>>,
+    /// Serializes room membership changes (join, leave) for this persona.
+    ///
+    /// Deliberately not `send_lock`: a join can spend half a minute posting an
+    /// invitation acceptance to River, and holding up the room's messages for
+    /// that long would be worse than the two invocations merely overlapping.
+    admin_lock: Arc<Mutex<()>>,
 }
 
 impl PersonaRuntime {
     fn config_dir(&self, config: &Config) -> PathBuf {
         config.persona_dir(&self.name)
     }
+}
+
+/// One running room stream, and the switch that stops it.
+///
+/// Per room rather than per persona, so a room added over IRC gets a stream of
+/// its own and a room taken away has exactly its own stream stopped — without
+/// interrupting the persona's other rooms.
+struct RoomStream {
+    shutdown: watch::Sender<bool>,
+    handle: JoinHandle<()>,
 }
 
 /// A persona's own identity in one room, read once at startup from riverctl's
@@ -407,6 +480,8 @@ pub struct Bridge {
     version: RwLock<String>,
     /// The last reaction set seen for each message (see [`ReactionState`]).
     reactions: Mutex<ReactionState>,
+    /// (persona, room) -> the stream relaying it.
+    streams: Mutex<HashMap<(String, String), RoomStream>>,
 }
 
 /// What the bridge needs to hand back when it is constructed.
@@ -439,6 +514,7 @@ impl Bridge {
             status: Mutex::new(Vec::new()),
             version: RwLock::new("unknown".to_string()),
             reactions: Mutex::new(ReactionState::new(REACTION_MEMORY)),
+            streams: Mutex::new(HashMap::new()),
         });
         BridgeParts {
             bridge,
@@ -503,7 +579,7 @@ impl Bridge {
                     rooms,
                     sessions: HashSet::new(),
                     send_lock: Arc::new(Mutex::new(())),
-                    shutdown: None,
+                    admin_lock: Arc::new(Mutex::new(())),
                 },
             );
         }
@@ -547,62 +623,439 @@ impl Bridge {
         }
     }
 
-    /// Start every persona's streams. The gateway is a bouncer: it tails the
-    /// rooms whether or not anyone is connected over IRC, so a client that
-    /// joins later sees a populated room rather than an empty shell.
-    pub async fn start_streams(self: &Arc<Self>) -> Vec<JoinHandle<()>> {
-        let mut handles = Vec::new();
-        let names: Vec<String> = self.personas.lock().await.keys().cloned().collect();
-        for name in names {
-            if let Some(persona) = self.personas.lock().await.get_mut(&name) {
-                let (tx, rx) = watch::channel(false);
-                persona.shutdown = Some(tx);
-                let rooms: Vec<(String, PathBuf)> = persona
-                    .rooms
-                    .iter()
-                    .map(|(r, dir)| (r.room.clone(), dir.clone()))
-                    .collect();
-                for (room, dir) in rooms {
-                    let spec = StreamSpec {
-                        persona: name.clone(),
-                        room,
-                        config_dir: dir,
-                        events: crate::river::riverctl::STREAM_EVENTS.to_string(),
-                    };
-                    let supervisor = StreamSupervisor::new(
-                        self.ctl.clone(),
-                        self.cfg.river.clone(),
-                        self.stream_tx.clone(),
-                    );
-                    handles.push(supervisor.spawn(spec, rx.clone()));
-                }
-            }
+    /// Start a stream for every room of every persona that does not have one.
+    /// The gateway is a bouncer: it tails the rooms whether or not anyone is
+    /// connected over IRC, so a client that joins later sees a populated room
+    /// rather than an empty shell.
+    pub async fn start_streams(self: &Arc<Self>) {
+        let wanted: Vec<(String, String, PathBuf)> = {
+            let personas = self.personas.lock().await;
+            personas
+                .values()
+                .flat_map(|p| {
+                    p.rooms
+                        .iter()
+                        .map(|(room, dir)| (p.name.clone(), room.room.clone(), dir.clone()))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        for (persona, room, dir) in wanted {
+            self.start_room_stream(&persona, &room, dir).await;
         }
-        handles
     }
 
-    /// Stop every stream supervisor and start fresh ones.
+    /// Start one room's stream unless it is already running.
+    ///
+    /// Every stream is its own supervisor with its own switch, so adding a room
+    /// to a persona that is already relaying starts exactly one new stream.
+    pub async fn start_room_stream(
+        self: &Arc<Self>,
+        persona: &str,
+        room: &str,
+        config_dir: PathBuf,
+    ) {
+        let key = (persona.to_string(), room.to_string());
+        let mut streams = self.streams.lock().await;
+        if streams.contains_key(&key) {
+            return;
+        }
+        let (shutdown, rx) = watch::channel(false);
+        let spec = StreamSpec {
+            persona: persona.to_string(),
+            room: room.to_string(),
+            config_dir,
+            events: crate::river::riverctl::STREAM_EVENTS.to_string(),
+        };
+        let supervisor = StreamSupervisor::new(
+            self.ctl.clone(),
+            self.cfg.river.clone(),
+            self.stream_tx.clone(),
+        );
+        let handle = supervisor.spawn(spec, rx);
+        streams.insert(key, RoomStream { shutdown, handle });
+    }
+
+    /// Stop one room's stream and wait for it to end.
+    ///
+    /// The signal path kills riverctl and returns without touching the bridge,
+    /// so a deliberate stop is not reported as a failure. The wait is bounded:
+    /// a supervisor that somehow fails to react must not hold up the caller
+    /// (an IRC command, for one).
+    pub async fn stop_room_stream(&self, persona: &str, room: &str) -> bool {
+        let stream = self
+            .streams
+            .lock()
+            .await
+            .remove(&(persona.to_string(), room.to_string()));
+        let Some(stream) = stream else {
+            return false;
+        };
+        let _ = stream.shutdown.send(true);
+        if tokio::time::timeout(Duration::from_secs(5), stream.handle)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                persona,
+                room,
+                "the room's stream did not stop within 5s of being told to"
+            );
+        }
+        true
+    }
+
+    /// Stop every stream (shutdown, and the first half of a restart).
+    pub async fn stop_streams(&self) {
+        let streams: Vec<RoomStream> = {
+            let mut guard = self.streams.lock().await;
+            guard.drain().map(|(_, stream)| stream).collect()
+        };
+        let mut waits = Vec::with_capacity(streams.len());
+        for stream in streams {
+            let _ = stream.shutdown.send(true);
+            waits.push(stream.handle);
+        }
+        for handle in waits {
+            if tokio::time::timeout(Duration::from_secs(5), handle)
+                .await
+                .is_err()
+            {
+                tracing::warn!("a room's stream did not stop within 5s of being told to");
+            }
+        }
+    }
+
+    /// Stop every stream and start fresh ones.
     ///
     /// Needed when the *node* restarted: streams that ran through it are dead
     /// even though their processes are alive and reporting nothing, so nothing
     /// below this layer would ever notice.
     pub async fn restart_streams(self: &Arc<Self>) {
+        // Waiting for the old streams to be gone matters: restarting while one
+        // is still running would relay every event twice (the dedupe ring
+        // catches messages, but not joins, edits or reactions).
+        self.stop_streams().await;
+        self.start_streams().await;
+    }
+
+    // ---- rooms, changed over IRC -------------------------------------------
+
+    /// The runtime of an enabled persona, with the lock that serializes its
+    /// riverctl work.
+    ///
+    /// A room change that names a persona the gateway does not have is refused
+    /// here, so the operator gets an answer about their mistake rather than a
+    /// confusing error from a riverctl invocation that was never going to work.
+    async fn persona_runtime(
+        &self,
+        persona: &str,
+    ) -> std::result::Result<(PathBuf, Arc<Mutex<()>>), String> {
+        let personas = self.personas.lock().await;
+        match personas.get(persona) {
+            Some(runtime) => Ok((runtime.config_dir(&self.cfg), runtime.admin_lock.clone())),
+            None => Err(format!(
+                "There is no enabled persona called `{persona}` here."
+            )),
+        }
+    }
+
+    /// Join a room as `persona`, start relaying it, and remember it in the
+    /// config file. This is what the control channel's `JOIN` does.
+    pub async fn add_room(
+        self: &Arc<Self>,
+        persona: &str,
+        target: &str,
+        nickname: Option<&str>,
+        channel: Option<String>,
+    ) -> RoomChange {
+        let (config_dir, admin_lock) = match self.persona_runtime(persona).await {
+            Ok(parts) => parts,
+            Err(reason) => return RoomChange::Refused { reason },
+        };
+        // One membership change at a time per persona: two joins (or a join and
+        // a leave) rewriting the same riverctl store at once is how a store
+        // ends up disagreeing with River about who is in what.
+        let _guard = admin_lock.lock_owned().await;
+
+        let room = match self.ctl.join_room(&config_dir, target, nickname).await {
+            Ok(Some(room)) => room,
+            Ok(None) => {
+                return RoomChange::Refused {
+                    // The target is not quoted here: it is often a 396-character
+                    // invitation code, and it is not what went wrong.
+                    reason: "riverctl accepted the join, but no new room appeared in this \
+                             persona's store, so there is nothing to relay yet.\n\
+                             If the room is one this persona is already in, `ROOMS` lists it; \
+                             otherwise give River a moment and try again."
+                        .to_string(),
+                };
+            }
+            Err(e) => {
+                return RoomChange::Refused {
+                    // `{:#}` keeps anyhow's context chain in the message: the
+                    // guidance about invitations and proof-of-work rooms is
+                    // part of it, and dropping it would leave a bare error.
+                    reason: format!("{e:#}"),
+                };
+            }
+        };
+
+        let already = {
+            let mut personas = self.personas.lock().await;
+            let Some(runtime) = personas.get_mut(persona) else {
+                return RoomChange::Refused {
+                    reason: format!("Persona `{persona}` went away while joining."),
+                };
+            };
+            if runtime.rooms.iter().any(|(r, _)| r.room == room) {
+                true
+            } else {
+                runtime.rooms.push((
+                    RoomConfig {
+                        room: room.clone(),
+                        channel,
+                        send: true,
+                    },
+                    config_dir.clone(),
+                ));
+                false
+            }
+        };
+
+        if !already {
+            // Learn the persona's own identity here, so routing can answer "is
+            // this member me?" without shelling out for every message.
+            match self.ctl.identity_whoami(&config_dir, &room).await {
+                Ok(who) => {
+                    let mut identities = self.identities.write().unwrap_or_else(|e| e.into_inner());
+                    identities.entry(persona.to_string()).or_default().insert(
+                        room.clone(),
+                        PersonaIdentity {
+                            verifying_key: who.verifying_key,
+                            member_id: who.member_id,
+                            nickname: who.nickname,
+                        },
+                    );
+                }
+                Err(e) => tracing::warn!(
+                    persona,
+                    room = %room,
+                    "the room was joined but this persona has no River identity in it yet ({e})"
+                ),
+            }
+            // Relay it from this moment: the room is a bouncer-side channel
+            // whether or not this connection stays open.
+            self.start_room_stream(persona, &room, config_dir.clone())
+                .await;
+        }
+
+        self.refresh_catalog().await;
+        let (channel, room_name) = {
+            let catalog = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+            match catalog.channel_by_room(&room) {
+                Some(entry) => (entry.channel.clone(), entry.room_name.clone()),
+                None => (channel_name(&room, None, None), None),
+            }
+        };
+        let note = self.persist_rooms().await.err().map(|e| format!("{e:#}"));
+
+        RoomChange::Added {
+            channel,
+            room,
+            room_name,
+            already,
+            note,
+        }
+    }
+
+    /// Leave a room as `persona`: stop relaying it, leave it on River, and drop
+    /// it from the config file. This is what the control channel's `PART` does.
+    pub async fn remove_room(self: &Arc<Self>, persona: &str, target: &str) -> RoomChange {
+        let (config_dir, admin_lock) = match self.persona_runtime(persona).await {
+            Ok(parts) => parts,
+            Err(reason) => return RoomChange::Refused { reason },
+        };
+        let _guard = admin_lock.lock_owned().await;
+
+        let Some(room) = self.resolve_own_room(persona, target).await else {
+            let channels = self.own_channels(persona).await;
+            let reason = if channels.is_empty() {
+                format!(
+                    "No room of persona `{persona}` matches `{target}`, and this persona has no \
+                     rooms of its own to leave: `ROOMS` lists what it can see."
+                )
+            } else {
+                format!(
+                    "No room of persona `{persona}` matches `{target}`. Say PART with one of \
+                     these, or with the room's key:\n{}",
+                    channels.join("\n")
+                )
+            };
+            return RoomChange::Refused { reason };
+        };
+        let channel = {
+            let catalog = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+            catalog
+                .channel_by_room(&room)
+                .map(|c| c.channel.clone())
+                .unwrap_or_else(|| channel_name(&room, None, None))
+        };
+
+        // Stop relaying first: the leave takes the membership out of riverctl's
+        // store, and a stream still polling a room that is no longer there
+        // spends its time failing.
+        self.stop_room_stream(persona, &room).await;
+        let leave_error = self
+            .ctl
+            .leave_room(&config_dir, &room)
+            .await
+            .err()
+            .map(|e| format!("{e:#}"));
         {
+            let mut personas = self.personas.lock().await;
+            if let Some(runtime) = personas.get_mut(persona) {
+                runtime.rooms.retain(|(r, _)| r.room != room);
+            }
+        }
+        {
+            let mut identities = self.identities.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(rooms) = identities.get_mut(persona) {
+                rooms.remove(&room);
+            }
+        }
+        self.refresh_catalog().await;
+        // Is any *other* persona still in that room? If so the channel stays,
+        // and only this persona stops seeing it.
+        let channel_gone = !self
+            .personas
+            .lock()
+            .await
+            .values()
+            .any(|p| p.rooms.iter().any(|(r, _)| r.room == room));
+
+        let mut notes: Vec<String> = Vec::new();
+        if let Some(e) = leave_error {
+            notes.push(format!(
+                "River did not confirm the leave ({e}), so the membership is still in this \
+                 persona's riverctl store: `riverctl room list` will keep showing it, and \
+                 `riverctl room leave {room}` can be retried when the node answers."
+            ));
+        }
+        if let Err(e) = self.persist_rooms().await {
+            notes.push(format!(
+                "The config file was not updated ({e:#}), so this room comes back at the next \
+                 restart."
+            ));
+        }
+        let note = if notes.is_empty() {
+            None
+        } else {
+            Some(notes.join("\n"))
+        };
+
+        RoomChange::Removed {
+            channel,
+            room,
+            channel_gone,
+            note,
+        }
+    }
+
+    /// Which of this persona's rooms does a name mean?
+    ///
+    /// Everything an operator has in front of them: the channel name, the room
+    /// key, a share link, a short handle (resolved through River's resolver) or
+    /// the room's own display name. Only rooms this persona actually has are
+    /// considered — a name that matches someone else's room is not a membership
+    /// this persona could leave.
+    async fn resolve_own_room(self: &Arc<Self>, persona: &str, target: &str) -> Option<String> {
+        let target = RiverCtl::room_id_from_input(target);
+        let lower = irc_lower(&target);
+        let rooms: Vec<RoomConfig> = {
             let personas = self.personas.lock().await;
-            for persona in personas.values() {
-                if let Some(tx) = &persona.shutdown {
-                    let _ = tx.send(true);
+            personas
+                .get(persona)?
+                .rooms
+                .iter()
+                .map(|(r, _)| r.clone())
+                .collect()
+        };
+        {
+            let catalog = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+            for entry in &catalog.channels {
+                if !rooms.iter().any(|r| r.room == entry.room) {
+                    continue;
+                }
+                let by_channel = irc_lower(&entry.channel) == lower;
+                let by_name = entry
+                    .room_name
+                    .as_deref()
+                    .map(|n| irc_lower(n) == lower)
+                    .unwrap_or(false);
+                if by_channel || by_name || entry.room == target {
+                    return Some(entry.room.clone());
                 }
             }
         }
-        // Let the supervisors kill their children. Restarting while an old
-        // stream is still running would relay every event twice (the dedupe
-        // ring catches messages, but not joins, edits or reactions).
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let handles = self.start_streams().await;
-        // The old handles are finished by now; this only keeps the new ones
-        // from being cancelled when the function returns.
-        drop(handles);
+        // A handle or a short link is not a room key, so ask River's resolver —
+        // then check it really is one of this persona's rooms.
+        if RiverCtl::looks_like_handle(&target) {
+            let config_dir = self.cfg.persona_dir(persona);
+            if let Ok(key) = self.ctl.resolve_handle(&config_dir, &target).await {
+                if rooms.iter().any(|r| r.room == key) {
+                    return Some(key);
+                }
+            }
+        }
+        None
+    }
+
+    /// The channels this persona has, for a "which room did you mean" answer.
+    async fn own_channels(self: &Arc<Self>, persona: &str) -> Vec<String> {
+        let rooms: Vec<String> = {
+            let personas = self.personas.lock().await;
+            match personas.get(persona) {
+                Some(runtime) => runtime.rooms.iter().map(|(r, _)| r.room.clone()).collect(),
+                None => Vec::new(),
+            }
+        };
+        let catalog = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<String> = catalog
+            .channels
+            .iter()
+            .filter(|c| rooms.contains(&c.room))
+            .map(|c| c.channel.clone())
+            .collect();
+        if out.is_empty() {
+            out = rooms.iter().map(|r| short_room(r)).collect();
+        }
+        out
+    }
+
+    /// Write the room lists back to the config file the gateway was started
+    /// with, so a room added or removed over IRC survives a restart.
+    ///
+    /// The runtime is the truth and the file is rebuilt from it: with two
+    /// changes in a row, writing the config's own copy would undo the first.
+    async fn persist_rooms(&self) -> Result<()> {
+        let Some(path) = &self.cfg.path else {
+            bail!(
+                "this gateway was started without a config file path, so room changes cannot be \
+                 saved"
+            );
+        };
+        let mut updated = (*self.cfg).clone();
+        {
+            let personas = self.personas.lock().await;
+            for persona in updated.personas.iter_mut() {
+                if let Some(runtime) = personas.get(&persona.name) {
+                    persona.rooms = runtime.rooms.iter().map(|(r, _)| r.clone()).collect();
+                }
+            }
+        }
+        crate::provision::write_config(path, &updated)
+            .with_context(|| format!("saving room changes to {}", path.display()))
     }
 
     /// Watch the Freenet node and repair the streams when it comes back.
@@ -664,7 +1117,7 @@ impl Bridge {
                         p.config_dir(&self.cfg),
                         p.rooms
                             .iter()
-                            .map(|(r, _)| (r.room.clone(), r.send))
+                            .map(|(r, dir)| (r.clone(), dir.clone()))
                             .collect(),
                     )
                 })
@@ -685,9 +1138,11 @@ impl Bridge {
                 .into_iter()
                 .collect();
 
-            for (room, _send) in rooms {
+            for (room_cfg, _dir) in rooms {
+                let room = room_cfg.room.clone();
                 let room_name = names.get(&room).cloned().filter(|n| !n.is_empty());
-                let channel = self.channel_name(&persona_name, &room, room_name.as_deref());
+                let channel =
+                    channel_name(&room, room_name.as_deref(), room_cfg.channel.as_deref());
                 room_channels.insert(room.clone(), channel.clone());
 
                 let members = match self.ctl.member_list(&config_dir, &room).await {
@@ -756,19 +1211,6 @@ impl Bridge {
             .filter(|p| p.rooms.iter().any(|(r, _)| r.room == room))
             .map(|p| (p.name.clone(), p.nick.clone()))
             .collect()
-    }
-
-    fn channel_name(&self, persona: &str, room: &str, room_name: Option<&str>) -> String {
-        // An explicit `channel` in the config wins.
-        let personas = self.cfg.personas.iter().find(|p| p.name == persona);
-        if let Some(p) = personas {
-            if let Some(r) = p.rooms.iter().find(|r| r.room == room) {
-                if let Some(chan) = &r.channel {
-                    return chan.clone();
-                }
-            }
-        }
-        crate::config::derive_channel(room, room_name)
     }
 
     /// Build the IRC-safe, collision-free nickname list for a room.
@@ -973,6 +1415,52 @@ impl Bridge {
                 } => {
                     let outcome = self.delete(&persona, &channel, &target).await;
                     let _ = reply.send(outcome);
+                }
+                // Room changes run as their own task: a join can spend half a
+                // minute on the network (accepting an invitation posts to
+                // River), and the bridge must keep relaying and sending while
+                // it does. The command itself is serialized per persona by its
+                // admin lock, not by this loop.
+                BridgeRequest::AddRoom {
+                    persona,
+                    target,
+                    nickname,
+                    channel,
+                    reply,
+                } => {
+                    let this = self.clone();
+                    tokio::spawn(async move {
+                        let outcome = match persona.as_deref() {
+                            Some(persona) => {
+                                this.add_room(persona, &target, nickname.as_deref(), channel)
+                                    .await
+                            }
+                            None => RoomChange::Refused {
+                                reason: "This connection is read-only. Authenticate with a \
+                                         session token to change rooms."
+                                    .to_string(),
+                            },
+                        };
+                        let _ = reply.send(outcome);
+                    });
+                }
+                BridgeRequest::RemoveRoom {
+                    persona,
+                    target,
+                    reply,
+                } => {
+                    let this = self.clone();
+                    tokio::spawn(async move {
+                        let outcome = match persona.as_deref() {
+                            Some(persona) => this.remove_room(persona, &target).await,
+                            None => RoomChange::Refused {
+                                reason: "This connection is read-only. Authenticate with a \
+                                         session token to change rooms."
+                                    .to_string(),
+                            },
+                        };
+                        let _ = reply.send(outcome);
+                    });
                 }
             }
         }
@@ -1986,5 +2474,343 @@ mod tests {
             state.observe("ROOM", "m1", one).is_none(),
             "the evicted message has lost its baseline"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Rooms changed over IRC
+    // -----------------------------------------------------------------------
+
+    /// A riverctl that keeps a room list in a file, so a join really adds a
+    /// room, a leave really removes one, and a stream really starts. Every
+    /// invocation is appended to a log the test can read back.
+    ///
+    /// `record_join`: whether `room join` records a membership. `false` is the
+    /// room this persona cannot enter — riverctl exits 0 having done nothing,
+    /// which is exactly the case the membership check exists for.
+    fn fake_riverctl(root: &std::path::Path, record_join: bool) -> std::path::PathBuf {
+        let state = root.join("rooms");
+        let log = root.join("calls.log");
+        let stream_marker = root.join("streams");
+        std::fs::create_dir_all(&stream_marker).unwrap();
+        // One room to begin with: the persona starts with something to relay.
+        std::fs::write(&state, format!("{}|Starting Room\n", STARTING_ROOM)).unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+echo "$@" >> "{log}"
+case "$*" in
+  *"--version"*) echo "river 0.2.38"; exit 0 ;;
+  *"room list"*)
+    printf '['
+    first=1
+    while IFS='|' read -r key name; do
+      [ -z "$key" ] && continue
+      [ "$first" -eq 0 ] && printf ','
+      first=0
+      printf '{{"name":"%s","owner_key":"%s","contract_key":"K","self_member_id":"abcd1234","signing_key_source":"stored"}}' "$name" "$key"
+    done < "{state}"
+    printf ']\n'
+    ;;
+  *"invite accept"*)
+    echo "{new_room}|Second Room" >> "{state}"
+    echo '{{"status":"success"}}'
+    ;;
+  *"room join"*)
+    key=$(echo "$*" | sed -E 's/.*room join ([A-Za-z0-9]+).*/\1/')
+    if [ "{record}" = "yes" ]; then echo "$key|Joined Room" >> "{state}"; fi
+    echo "joined $key"
+    ;;
+  *"room leave"*)
+    key=$(echo "$*" | sed -E 's/.*room leave ([A-Za-z0-9]+).*/\1/')
+    grep -v "^$key|" "{state}" > "{state}.new" || true
+    mv "{state}.new" "{state}"
+    echo '{{"status":"success"}}'
+    ;;
+  *"identity whoami"*)
+    room=$(echo "$*" | sed -E 's/.*identity whoami ([A-Za-z0-9]+).*/\1/')
+    printf '{{"room":"%s","member_id":"abcd1234","verifying_key":"VK%s","nickname":"sam","is_owner":false,"signing_key_source":"stored"}}\n' "$room" "$room"
+    ;;
+  *"member list"*)
+    printf '[{{"member_id":"abcd1234","nickname":"sam","verifying_key":"VK"}}]\n'
+    ;;
+  *"room short-link"*)
+    printf '{{"handle":"HANDLE","long_link":"https://example/?room=K","short_link":"https://example/?room=HANDLE","entry_exists":true}}\n'
+    ;;
+  *"message stream"*)
+    room=$(echo "$*" | sed -E 's/.*message stream ([A-Za-z0-9]+).*/\1/')
+    touch "{marker}/$room"
+    sleep 30
+    ;;
+  *)
+    echo '{{}}'
+    ;;
+esac
+"#,
+            log = log.display(),
+            state = state.display(),
+            marker = stream_marker.display(),
+            new_room = NEW_ROOM,
+            record = if record_join { "yes" } else { "no" },
+        );
+        let path = root.join("riverctl");
+        std::fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&path, permissions).unwrap();
+        }
+        path
+    }
+
+    const STARTING_ROOM: &str = "CMAG8q9fY1Pzpv5PMQLm536HKbqhTHCzTKimGLpD4UQw";
+    const NEW_ROOM: &str = "HTXwr8kntVujdX3jm3yrauCMAG8q9fY1Pzpv5PMQLm536HK";
+    /// A room this persona is not in and (with `record_join: false`) cannot get
+    /// into.
+    const UNJOINABLE_ROOM: &str = "FdPq7KjYzWnRbXcLhUeAgSoEiT4vN6yDkZsPfM8Vt2mQ";
+
+    /// A bridge over a fake riverctl, with the config file written for real so
+    /// a saved room change can be read back.
+    struct TestBridge {
+        _root: tempfile::TempDir,
+        bridge: Arc<Bridge>,
+        catalog: Arc<RwLock<Catalog>>,
+        config_file: PathBuf,
+        stream_markers: PathBuf,
+        calls_log: PathBuf,
+        /// Dropping this closes the stream channel, which makes every stream
+        /// supervisor give up — so the test holds it for as long as the bridge.
+        _streams: mpsc::Receiver<StreamMsg>,
+    }
+
+    async fn test_bridge(record_join: bool) -> TestBridge {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_path_buf();
+        let script = fake_riverctl(&dir, record_join);
+        let config_file = dir.join("config.toml");
+        std::fs::write(&config_file, "# test config\n").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.server.require_auth = false;
+        cfg.river.riverctl = script;
+        cfg.river.data_dir = dir.join("data");
+        // The watchdog and the canary both talk to the node; neither is what
+        // this test is about.
+        cfg.river.node_probe_interval_secs = 0;
+        cfg.river.canary_on_startup = false;
+        cfg.path = Some(config_file.clone());
+        cfg.personas.push(crate::config::PersonaConfig {
+            name: "sam".into(),
+            nick: "sam".into(),
+            mode: PersonaMode::Puppet,
+            rooms: vec![RoomConfig {
+                room: STARTING_ROOM.into(),
+                channel: None,
+                send: true,
+            }],
+            auto_join: true,
+            single_session: false,
+            enabled: true,
+        });
+        crate::provision::write_config(&config_file, &cfg).unwrap();
+        let cfg = Arc::new(cfg);
+
+        let catalog = Arc::new(RwLock::new(Catalog::default()));
+        let (commands_tx, _commands_rx) = mpsc::channel(64);
+        let handle = Arc::new(ServerHandle::new(commands_tx));
+        let parts = Bridge::build(cfg, catalog.clone(), handle);
+        let bridge = parts.bridge.clone();
+        bridge.clone().initialise().await.unwrap();
+        bridge.clone().start_streams().await;
+
+        TestBridge {
+            stream_markers: dir.join("streams"),
+            calls_log: dir.join("calls.log"),
+            config_file,
+            _root: root,
+            bridge,
+            catalog,
+            _streams: parts.streams,
+        }
+    }
+
+    /// Wait for a file to appear, up to a couple of seconds.
+    async fn wait_for_file(path: &std::path::Path) -> bool {
+        for _ in 0..100 {
+            if path.exists() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    fn catalog_has(catalog: &Arc<RwLock<Catalog>>, channel: &str) -> bool {
+        let catalog = catalog.read().unwrap_or_else(|e| e.into_inner());
+        catalog.channel(&irc_lower(channel)).is_some()
+    }
+
+    fn config_text(test: &TestBridge) -> String {
+        std::fs::read_to_string(&test.config_file).unwrap()
+    }
+
+    fn calls(test: &TestBridge) -> String {
+        std::fs::read_to_string(&test.calls_log).unwrap_or_default()
+    }
+
+    /// The whole point of the feature: a room can be joined and left from IRC,
+    /// which means joining it on River, relaying it, saving it — and then
+    /// undoing all three.
+    #[tokio::test]
+    async fn a_room_added_at_runtime_is_relayed_and_saved() {
+        let test = test_bridge(true).await;
+        let bridge = test.bridge.clone();
+
+        // The room the persona starts with is already relayed.
+        let starting_channel = {
+            let catalog = test.catalog.read().unwrap_or_else(|e| e.into_inner());
+            catalog
+                .channel_by_room(STARTING_ROOM)
+                .map(|c| c.channel.clone())
+                .expect("the starting room should be a channel")
+        };
+        assert!(
+            wait_for_file(&test.stream_markers.join(STARTING_ROOM)).await,
+            "the starting room should have a stream"
+        );
+
+        // JOIN with an invitation code, the way a person would paste it.
+        let change = bridge
+            .add_room("sam", &"k".repeat(300), Some("sam"), None)
+            .await;
+        let channel = match change {
+            RoomChange::Added {
+                ref channel,
+                ref room,
+                already,
+                ref note,
+                ref room_name,
+            } => {
+                assert_eq!(room, NEW_ROOM, "the room that appeared in the store");
+                assert!(!already);
+                assert_eq!(room_name.as_deref(), Some("Second Room"));
+                assert!(note.is_none(), "nothing went wrong: {note:?}");
+                channel.clone()
+            }
+            other => panic!("expected the room to be joined, got {other:?}"),
+        };
+        assert!(
+            channel.starts_with('#'),
+            "the room needs a channel name: {channel}"
+        );
+        assert_ne!(channel, starting_channel, "two rooms, two channels");
+        assert!(
+            catalog_has(&test.catalog, &channel),
+            "the new room should be in the catalog as {channel}"
+        );
+        {
+            let catalog = test.catalog.read().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                catalog.visible_to(&irc_lower(&channel), Some("sam")),
+                "the persona that joined it can see it"
+            );
+        }
+        assert!(
+            wait_for_file(&test.stream_markers.join(NEW_ROOM)).await,
+            "the new room should be relaying: its stream must have started"
+        );
+        assert!(
+            config_text(&test).contains(NEW_ROOM),
+            "the join should be saved to the config file"
+        );
+
+        // PART by channel name, which is what a client has in front of it.
+        let change = bridge.remove_room("sam", &channel).await;
+        match change {
+            RoomChange::Removed {
+                channel: ref removed,
+                ref room,
+                channel_gone,
+                ref note,
+            } => {
+                assert_eq!(removed, &channel);
+                assert_eq!(room, NEW_ROOM);
+                assert!(channel_gone, "no other persona was in that room");
+                assert!(note.is_none(), "nothing went wrong: {note:?}");
+            }
+            other => panic!("expected the room to be left, got {other:?}"),
+        }
+        assert!(
+            !catalog_has(&test.catalog, &channel),
+            "the channel should be gone from the catalog"
+        );
+        assert!(
+            !config_text(&test).contains(NEW_ROOM),
+            "the leave should be saved to the config file too"
+        );
+        assert!(
+            catalog_has(&test.catalog, &starting_channel),
+            "the persona's other room must not be disturbed"
+        );
+        let log = calls(&test);
+        assert!(
+            log.contains(&format!("room leave {NEW_ROOM}")),
+            "the room must be left on River as well:\n{log}"
+        );
+        assert!(
+            log.contains("invite accept"),
+            "the invitation must have been accepted:\n{log}"
+        );
+    }
+
+    /// A room this persona cannot enter: riverctl exits 0 without recording
+    /// anything, so the answer must be a refusal that says what to do instead —
+    /// and it must not leave a channel behind.
+    #[tokio::test]
+    async fn a_room_that_cannot_be_entered_is_refused_with_guidance() {
+        let test = test_bridge(false).await;
+        let change = test
+            .bridge
+            .clone()
+            .add_room("sam", UNJOINABLE_ROOM, None, None)
+            .await;
+        match change {
+            RoomChange::Refused { reason } => {
+                assert!(
+                    reason.contains("invitation"),
+                    "the refusal should say how to get in: {reason}"
+                );
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert!(!config_text(&test).contains(NEW_ROOM));
+    }
+
+    /// Leaving a room this persona does not have, and a room change for a
+    /// persona that does not exist: both are refused, and the refusal names
+    /// what could have worked instead.
+    #[tokio::test]
+    async fn unknown_rooms_and_personas_are_refused_by_name() {
+        let test = test_bridge(true).await;
+        match test
+            .bridge
+            .clone()
+            .remove_room("sam", "#no-such-room")
+            .await
+        {
+            RoomChange::Refused { reason } => {
+                assert!(
+                    reason.contains("No room of persona `sam` matches"),
+                    "the refusal should say what was not found: {reason}"
+                );
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        match test.bridge.clone().remove_room("nobody", "#x").await {
+            RoomChange::Refused { reason } => assert!(reason.contains("nobody")),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        // The persona's own room is untouched by either refusal.
+        assert!(config_text(&test).contains(STARTING_ROOM));
     }
 }

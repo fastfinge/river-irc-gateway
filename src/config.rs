@@ -21,6 +21,12 @@ pub struct Config {
     /// One entry per River identity the gateway can speak as.
     #[serde(default, rename = "persona")]
     pub personas: Vec<PersonaConfig>,
+    /// Where this config was read from. Not part of the document — it is how a
+    /// *running* gateway writes a room-list change back to the file the
+    /// operator pointed it at, and it is skipped on the way in and out so a
+    /// written config never grows a `path = "..."` line of its own.
+    #[serde(skip)]
+    pub path: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -387,6 +393,7 @@ impl Config {
             .with_context(|| format!("reading config file {}", path.display()))?;
         let mut cfg: Config = toml::from_str(&text)
             .with_context(|| format!("parsing config file {}", path.display()))?;
+        cfg.path = Some(path.to_path_buf());
         cfg.river.data_dir = expand_tilde(&cfg.river.data_dir);
         cfg.river.riverctl = expand_tilde(&cfg.river.riverctl);
         cfg.validate()?;
