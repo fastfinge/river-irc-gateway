@@ -831,6 +831,26 @@ pub async fn doctor(cfg_path: &Path, cfg: &Config) -> Result<usize> {
         ),
     }
 
+    // The shape canary: is everything this gateway parses still in riverctl's
+    // output, under the same field names? Tolerance hides a rename, so this is
+    // the only check that notices one before it turns into a quiet channel.
+    let canary = crate::river::canary::Canary::from_config(&cfg.river);
+    for persona in cfg.enabled_personas() {
+        let Some(room) = persona.rooms.first() else {
+            continue;
+        };
+        let config_dir = cfg.persona_dir(&persona.name);
+        for finding in canary
+            .check_room(&persona.name, &config_dir, &room.room)
+            .await
+        {
+            check(
+                finding.ok,
+                format!("canary {}: {}", finding.name, finding.detail),
+            );
+        }
+    }
+
     // The Freenet node's client API.
     let node = cfg.river.node_url.clone().unwrap_or_else(|| {
         "ws://127.0.0.1:7509/v1/contract/command?encodingProtocol=native".to_string()

@@ -192,6 +192,45 @@ replays the last few messages so the seconds in between are not a hole. The
 gateway's de-duplication drops anything it has already shown, so a recycle
 does not repeat messages the clients have seen.
 
+## Noticing a riverctl that changed under us
+
+This gateway reads `riverctl`'s JSON, and riverctl's JSON is not a versioned
+contract. Upstream says so plainly: new fields are added to events regularly
+(the message table has grown twice), a consumer should key off `type` and
+tolerate unknown fields, and a program should never ask for `--events all`
+because it gains every event kind a later release adds.
+
+Tolerating additions is easy. The dangerous direction is the other one: a
+*renamed* or dropped field parses perfectly well and simply reads as absent, so
+the gateway goes quiet instead of loud. Both silent relaying failures this
+project has had were that shape — the CLI said nothing anyone could act on.
+
+So the gateway carries a **shape canary** (`src/river/canary.rs`). It runs at
+startup (`canary_on_startup`, default true) and in `river-irc-gateway doctor`,
+and it asks not "did it parse?" but **"are the keys the bridge reads still in
+the payload?"**:
+
+* `room list`, `identity whoami` and `member list` are checked for the keys the
+  gateway reads, with the keys that *were* present quoted as evidence when one
+  is missing.
+* A real `riverctl message stream` is run with the flags the gateway really
+  passes, for a few seconds (`canary_secs`, default 5; 0 disables the canary),
+  and its event lines are parsed. That catches a flag that moved, an exit code
+  that changed meaning, an event kind outside the list being asked for, and a
+  line that stopped being JSON.
+
+Findings are logged and never stop the gateway: it keeps relaying whatever
+still works, and the operator decides whether the change needs an upgrade, a
+workaround, or a port to the library API.
+
+Deliberately **not** done: pinning a riverctl version. An out-of-date riverctl
+is not protected by being pinned — it is left behind. River occasionally re-keys
+a room's contract, which moves the room to a new address; a client too old to
+move it stops carrying traffic until a current client does, and riverctl itself
+nags on stderr to `cargo install riverctl`. A pin is a deadline, not a strategy:
+the point of noticing a shape change is to make the upgrade small and
+deliberate, not to avoid it.
+
 ## Security notes
 
 * A session token is gateway access, not a River key: someone with the token can

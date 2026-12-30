@@ -13,10 +13,12 @@
 //! * riverctl is LGPL-3.0. Calling it as a separate program keeps this
 //!   project's licensing simple.
 
+pub mod canary;
 pub mod events;
 pub mod riverctl;
 pub mod stream;
 
+pub use canary::{Canary, Finding};
 pub use events::RiverEvent;
 pub use riverctl::{IdentityInfo, MemberRow, RiverCtl, StoredRoom};
 pub use stream::{StreamMsg, StreamSpec, StreamSupervisor};

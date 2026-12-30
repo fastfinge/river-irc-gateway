@@ -116,6 +116,22 @@ pub struct RiverConfig {
     /// `node_probe_interval_secs` is the only recovery path).
     #[serde(default = "default_stream_max_age")]
     pub stream_max_age_secs: u64,
+    /// Seconds the shape canary spends watching one real
+    /// `riverctl message stream` (its one-shot checks run regardless).
+    ///
+    /// riverctl's JSON is not a versioned contract, and this gateway's parsers
+    /// are deliberately tolerant, so a *renamed* field reads as absent rather
+    /// than as an error. The canary asks whether the keys the bridge reads are
+    /// still in the payload, over the real commands and the real flags, so an
+    /// upstream change is loud instead of silent. 0 turns it off entirely.
+    #[serde(default = "default_canary_secs")]
+    pub canary_secs: u64,
+
+    /// Run the shape canary once at startup, logging what it finds. Findings
+    /// never stop the gateway: it keeps relaying whatever still works.
+    #[serde(default = "default_true")]
+    pub canary_on_startup: bool,
+
     /// How many recent messages a restarted stream replays, so the seconds
     /// between the old stream and the new one are not a hole. The bridge
     /// drops the ones it has already shown (see `recent_message_ids`), so
@@ -238,6 +254,10 @@ fn default_poll_interval() -> u64 {
 fn default_stream_max_age() -> u64 {
     300
 }
+fn default_canary_secs() -> u64 {
+    5
+}
+
 fn default_stream_initial_messages() -> u64 {
     5
 }
@@ -276,6 +296,8 @@ impl Default for RiverConfig {
             subscribe: false,
             poll_interval_ms: default_poll_interval(),
             stream_max_age_secs: default_stream_max_age(),
+            canary_secs: default_canary_secs(),
+            canary_on_startup: default_true(),
             stream_initial_messages: default_stream_initial_messages(),
             node_probe_interval_secs: default_node_probe_interval(),
         }

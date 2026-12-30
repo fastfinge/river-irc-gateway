@@ -49,6 +49,43 @@ pub async fn serve(cfg: Arc<Config>, allow_empty: bool) -> Result<()> {
         );
     }
 
+    // The shape canary, before any stream starts: does riverctl still print the
+    // keys this gateway reads? The parsers are tolerant enough to read a
+    // renamed field as `None`, which is how an upstream change turns into a
+    // quiet channel instead of a loud log. Findings never stop the gateway —
+    // it relays whatever still works — but they must be impossible to miss.
+    if cfg.river.canary_on_startup {
+        let canary = crate::river::canary::Canary::from_config(&cfg.river);
+        for persona in cfg.enabled_personas() {
+            let Some(room) = persona.rooms.first() else {
+                continue;
+            };
+            let config_dir = cfg.persona_dir(&persona.name);
+            for finding in canary
+                .check_room(&persona.name, &config_dir, &room.room)
+                .await
+            {
+                if finding.ok {
+                    tracing::info!(
+                        persona = %persona.name,
+                        check = %finding.name,
+                        "canary: {}",
+                        finding.detail
+                    );
+                } else {
+                    tracing::error!(
+                        persona = %persona.name,
+                        check = %finding.name,
+                        "riverctl's output no longer matches what this gateway reads: {}. The \
+                         gateway keeps running; upgrade riverctl (`cargo install riverctl`) and run \
+                         `river-irc-gateway doctor`",
+                        finding.detail
+                    );
+                }
+            }
+        }
+    }
+
     let catalog = Arc::new(RwLock::new(Catalog::default()));
     // River -> IRC.
     let (command_tx, command_rx) = mpsc::channel(IRC_COMMAND_QUEUE);
